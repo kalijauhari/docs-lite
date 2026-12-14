@@ -1,0 +1,20 @@
+export { Doc } from './doc.js';
+export {
+  HEAD,
+  compareIds,
+  idEquals,
+  idKey,
+  isHead,
+  isSingleCodePoint,
+  isUsableSiteId,
+  type Anchor,
+  type DeleteOp,
+  type ElementId,
+  type InsertOp,
+  type Op,
+  type OpEnvelope,
+  type SiteId,
+  type Snapshot,
+  type SnapshotNode,
+  type StateVector,
+} from './types.js';

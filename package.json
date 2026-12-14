@@ -1,0 +1,27 @@
+{
+  "name": "google-docs-lite",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Real-time collaborative text editor built on a hand-written RGA CRDT.",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c blue,green \"npm run dev -w @docs-lite/server\" \"npm run dev -w @docs-lite/client\"",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "concurrently": "^9.0.0",
+    "fast-check": "^3.23.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}

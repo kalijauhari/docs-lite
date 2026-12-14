@@ -1,0 +1,18 @@
+{
+  "name": "@docs-lite/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Typed wire protocol + hand-written validators shared by client and server.",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@docs-lite/crdt": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}
