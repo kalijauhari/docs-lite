@@ -5,11 +5,22 @@
  */
 import { WebSocket } from 'ws';
 import { Doc, type Op, type StateVector } from '@docs-lite/crdt';
-import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from '@docs-lite/protocol';
+import { PROTOCOL_VERSION, type ClientMessage, type CursorState, type PeerInfo, type ServerMessage } from '@docs-lite/protocol';
 
 export class TestClient {
   readonly doc: Doc;
   readonly received: ServerMessage[] = [];
+  /** Peer table built exactly the way a real client must: `full` replaces, upserts merge, `leave` removes. */
+  readonly peers = new Map<string, PeerInfo>();
+  /** Every presence message observed, in arrival order, tagged with the doc text at that moment. */
+  readonly presenceLog: Array<{
+    full: boolean;
+    peers: PeerInfo[];
+    text: string;
+    sv: StateVector;
+    /** For each peer cursor in the message: where its head resolved in OUR doc at arrival (null = undelivered). */
+    heads: Array<{ site: string; pos: number | null }>;
+  }> = [];
   /** Highest seq the server has acked for our own site. */
   acked = 0;
   closed: { code: number; reason: string } | null = null;
@@ -75,6 +86,20 @@ export class TestClient {
       case 'ack':
         if (msg.site === this.site) this.acked = Math.max(this.acked, msg.seq);
         break;
+      case 'presence':
+        if (msg.full) this.peers.clear();
+        for (const p of msg.peers) this.peers.set(p.site, p);
+        this.presenceLog.push({
+          full: msg.full,
+          peers: msg.peers,
+          text: this.doc.text(),
+          sv: this.doc.stateVector(),
+          heads: msg.peers.filter((p) => p.cursor).map((p) => ({ site: p.site, pos: this.doc.resolveAnchor(p.cursor!.head) })),
+        });
+        break;
+      case 'leave':
+        this.peers.delete(msg.site);
+        break;
       default:
         break;
     }
@@ -92,8 +117,22 @@ export class TestClient {
   async join(stateVector: StateVector = this.doc.stateVector()): Promise<void> {
     await this.open();
     const before = this.received.length;
-    this.send({ type: 'join', v: PROTOCOL_VERSION, docId: this.docId, site: this.site, name: this.name, color: '#888', stateVector });
-    await this.waitFor(() => this.received.slice(before).some((m) => m.type === 'ack'));
+    this.send({ type: 'join', v: PROTOCOL_VERSION, docId: this.docId, site: this.site, name: this.name, stateVector });
+    // `ack` precedes the full peer list on the wire; wait for both so `peers` is populated.
+    await this.waitFor(() => {
+      const mine = this.received.slice(before);
+      return mine.some((m) => m.type === 'ack') && mine.some((m) => m.type === 'presence' && m.full);
+    });
+  }
+
+  sendPresence(cursor: CursorState | null, name?: string): void {
+    this.send({ type: 'presence', cursor, ...(name === undefined ? {} : { name }) });
+  }
+
+  /** Caret anchored after our own element at `index` (a real, delivered element). */
+  caretAt(index: number): CursorState {
+    const a = this.doc.anchorAt(index);
+    return { head: a, anchor: a };
   }
 
   /** Type text locally (optimistic) and send the resulting ops. Returns them. */

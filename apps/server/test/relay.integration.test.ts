@@ -261,7 +261,7 @@ describe('validation and hostile input', () => {
     ['empty site', { site: '' }],
     ['site named like an Object.prototype member', { site: 'constructor' }],
     ['site named __proto__', { site: '__proto__' }],
-    ['over-long name', { name: 'n'.repeat(LIMITS.maxNameLength + 1) }],
+    ['over-long name', { name: 'n'.repeat(LIMITS.maxRawNameLength + 1) }],
     ['state vector with negative seq', { stateVector: { A: -1 } }],
     ['state vector that is not an object', { stateVector: 5 }],
   ];
@@ -269,7 +269,7 @@ describe('validation and hostile input', () => {
     it(`closes the socket on bad join: ${name}`, async () => {
       const c = client('Z');
       await c.open();
-      c.send({ type: 'join', v: PROTOCOL_VERSION, docId: 'ok', site: 'Z', name: 'Z', color: '#000', stateVector: {}, ...patch } as never);
+      c.send({ type: 'join', v: PROTOCOL_VERSION, docId: 'ok', site: 'Z', name: 'Z', stateVector: {}, ...patch } as never);
       await c.waitClosed();
       expect(c.closed?.code).toBe(1008);
       expect(relay.roomCount()).toBeLessThanOrEqual(0);
@@ -279,7 +279,7 @@ describe('validation and hostile input', () => {
   it('closes the socket on a second join', async () => {
     const c = client('A');
     await c.join();
-    c.send({ type: 'join', v: PROTOCOL_VERSION, docId: 'room1', site: 'A', name: 'A', color: '#000', stateVector: {} });
+    c.send({ type: 'join', v: PROTOCOL_VERSION, docId: 'room1', site: 'A', name: 'A', stateVector: {} });
     await c.waitClosed();
     expect(c.closed?.code).toBe(1008);
   });
@@ -362,7 +362,7 @@ describe('validation and hostile input', () => {
   it('does not crash on a socket that vanishes mid-join', async () => {
     const raw = new WebSocket(`ws://127.0.0.1:${relay.port}/ws`);
     await new Promise<void>((r) => raw.once('open', () => r()));
-    raw.send(JSON.stringify({ type: 'join', v: PROTOCOL_VERSION, docId: 'gone', site: 'G', name: 'G', color: '#000', stateVector: {} }));
+    raw.send(JSON.stringify({ type: 'join', v: PROTOCOL_VERSION, docId: 'gone', site: 'G', name: 'G', stateVector: {} }));
     raw.terminate();
     const c = client('A');
     await c.join(); // server is alive and serving

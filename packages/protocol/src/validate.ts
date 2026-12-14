@@ -12,6 +12,7 @@ import {
   LIMITS,
   PROTOCOL_VERSION,
   type ClientMessage,
+  type ClientPresenceMessage,
   type CursorState,
 } from './messages.js';
 
@@ -111,13 +112,14 @@ export function parseClientMessage(raw: string): ClientMessage {
     case 'join': {
       if (data['v'] !== PROTOCOL_VERSION) fail(`unsupported protocol version (want ${PROTOCOL_VERSION})`);
       if (!isValidDocId(data['docId'])) fail('invalid docId');
+      // `color` is not part of join any more: the server picks it. A stray one is ignored
+      // (never copied), so an old client can't smuggle a CSS string through.
       return {
         type: 'join',
         v: PROTOCOL_VERSION,
         docId: data['docId'],
         site: siteId(data['site'], 'site'),
-        name: str(data, 'name', LIMITS.maxNameLength),
-        color: str(data, 'color', 32),
+        name: str(data, 'name', LIMITS.maxRawNameLength),
         stateVector: validateStateVector(data['stateVector']),
       };
     }
@@ -127,8 +129,15 @@ export function parseClientMessage(raw: string): ClientMessage {
       if (ops.length === 0 || ops.length > LIMITS.maxOpsPerMessage) fail(`ops must have 1..${LIMITS.maxOpsPerMessage} entries`);
       return { type: 'op', ops: ops.map(validateOp) };
     }
-    case 'presence':
-      return { type: 'presence', cursor: cursor(data['cursor']) };
+    case 'presence': {
+      const hasCursor = 'cursor' in data;
+      const hasName = 'name' in data;
+      if (!hasCursor && !hasName) return fail('presence needs "cursor" and/or "name"');
+      const out: ClientPresenceMessage = { type: 'presence' };
+      if (hasCursor) out.cursor = cursor(data['cursor']);
+      if (hasName) out.name = str(data, 'name', LIMITS.maxRawNameLength);
+      return out;
+    }
     case 'ping':
       return { type: 'ping' };
     default:

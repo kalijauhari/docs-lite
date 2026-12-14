@@ -29,6 +29,48 @@
  *     client resends everything from there. Ops in a batch must all belong to the
  *     sender's own site; anything else is a protocol violation and closes the socket.
  *
+ * ## Presence (M4)
+ * Presence is EPHEMERAL, in-memory only. It never touches the op log, the state vector
+ * or snapshots, and a server restart starts with nobody present.
+ *
+ *   - Cursors are CRDT anchors ("after element X"; HEAD = start of doc), never integer
+ *     indexes, so they stay correct while remote ops arrive. A client re-resolves peers
+ *     against its own document on EVERY document change. An anchor whose element has not
+ *     been delivered yet resolves to nothing and the cursor is hidden until it is.
+ *   - `join` carries a display `name` but no color. The server sanitizes the name
+ *     (control chars stripped, trimmed, <= LIMITS.maxNameLength, else "Anonymous <animal>")
+ *     and PICKS the color from a fixed palette (least-used in the room), so a color is never
+ *     user-controlled.
+ *   - Client `presence {cursor?, name?}`: `cursor` absent = unchanged, `null` = no cursor.
+ *     `name` renames the sender (sanitized again; this is the only rename path).
+ *   - Server `presence {full, peers}`: `full: true` is the complete peer list, sent once to
+ *     the joiner right after `ack` (it REPLACES the client's peer table). `full: false` is
+ *     an UPSERT of only the peers that changed, sent to everyone in the room, the sender
+ *     included (that is how a sender learns its sanitized name and assigned color).
+ *     `leave {site}` removes a peer. No other message ever carries the whole list.
+ *   - Coalescing: upserts are batched on a short tick, latest state per site wins.
+ *   - Ordering invariant: ops are persisted and broadcast SYNCHRONOUSLY while handling the
+ *     sender's message; presence is only flushed on the later tick. And one socket's
+ *     messages are processed in order, so a client's presence can never reach anyone before
+ *     the ops it was sent after. A cursor anchored on a just-typed character therefore never
+ *     references an element the observer has not been sent (and if it ever did, e.g. after
+ *     a rejected gap batch, the observer simply hides it).
+ *   - Superseded connection: a new `join` for a site that is already connected closes the
+ *     OLD socket with 1008 / SUPERSEDED_REASON and replaces it in place. No `leave` is sent;
+ *     observers just see an upsert. A client that receives this close must NOT reconnect
+ *     (two tabs fighting for one site would loop forever); it stays offline and says why.
+ *   - Heartbeat: the client sends `ping` every LIMITS.heartbeatIntervalMs and the server
+ *     answers `pong`. Any frame counts as liveness. A peer silent for
+ *     LIMITS.heartbeatMissLimit intervals is evicted: `leave` is broadcast (exactly once,
+ *     even if the close event fires afterwards) and the socket is closed with
+ *     4000 / HEARTBEAT_REASON. A client that sees no `pong` within
+ *     LIMITS.heartbeatTimeoutMs closes its socket and reconnects.
+ *   - Limits: at most LIMITS.maxPeersPerRoom peers (join beyond that gets
+ *     `error {code: 'room_full'}` and close 1013); at most LIMITS.presencePerSecond presence
+ *     messages per second per socket (excess is DROPPED; the socket is closed with 1008 only
+ *     after LIMITS.presenceAbuseSeconds consecutive seconds over the limit).
+ *   - A malformed presence message closes only the sender's socket.
+ *
  * ## Known limitation
  * Site ids are generated fresh per page load. A reload therefore loses unsynced
  * offline edits (they live only in memory). Reusing a site id would require the server
@@ -44,12 +86,37 @@ export const LIMITS = {
   maxMessageBytes: 1024 * 1024,
   /** Max ops in one `op` message. */
   maxOpsPerMessage: 5000,
-  /** Max display-name length. */
-  maxNameLength: 40,
+  /** Max display-name length AFTER sanitizing (code points). */
+  maxNameLength: 32,
+  /** Max display-name length accepted on the wire BEFORE sanitizing (UTF-16 units). */
+  maxRawNameLength: 128,
   /** Max docId length. */
   maxDocIdLength: 64,
   maxSiteIdLength: 64,
+  /** Max simultaneous peers in one room. */
+  maxPeersPerRoom: 50,
+  /** Max `presence` messages per second per socket; excess is dropped. */
+  presencePerSecond: 30,
+  /** Close a socket only after this many CONSECUTIVE seconds over the presence limit. */
+  presenceAbuseSeconds: 5,
+  /** Server batches presence upserts on this tick. */
+  presenceTickMs: 30,
+  /** Client ping period. */
+  heartbeatIntervalMs: 10_000,
+  /** Server evicts a peer silent for this many heartbeat intervals. */
+  heartbeatMissLimit: 3,
+  /** Client reconnects if no `pong` arrives this long after a `ping`. */
+  heartbeatTimeoutMs: 15_000,
 } as const;
+
+/** WebSocket close codes / reasons the client has to recognise. */
+export const CLOSE = {
+  policy: 1008,
+  tryAgainLater: 1013,
+  heartbeat: 4000,
+} as const;
+export const SUPERSEDED_REASON = 'superseded by a newer connection';
+export const HEARTBEAT_REASON = 'heartbeat timeout';
 
 /** docId charset: letters, digits, `_`, `-`; 1..maxDocIdLength chars. */
 export const DOC_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -76,8 +143,8 @@ export interface JoinMessage {
   v: number;
   docId: string;
   site: string;
+  /** Requested display name; the server sanitizes it. There is deliberately no color. */
   name: string;
-  color: string;
   /** What the client already has. Empty for a brand-new client. */
   stateVector: StateVector;
 }
@@ -89,7 +156,10 @@ export interface ClientOpMessage {
 
 export interface ClientPresenceMessage {
   type: 'presence';
-  cursor: CursorState | null;
+  /** Absent = unchanged, null = no cursor. */
+  cursor?: CursorState | null;
+  /** Rename (sanitized by the server). */
+  name?: string;
 }
 
 export interface PingMessage {
@@ -137,6 +207,8 @@ export interface ResyncMessage {
 
 export interface ServerPresenceMessage {
   type: 'presence';
+  /** true: complete peer list (replace the table). false: upsert of changed peers only. */
+  full: boolean;
   peers: PeerInfo[];
 }
 
@@ -149,9 +221,12 @@ export interface PongMessage {
   type: 'pong';
 }
 
+export type ErrorCode = 'room_full' | 'superseded' | 'protocol';
+
 export interface ErrorMessage {
   type: 'error';
   message: string;
+  code?: ErrorCode;
 }
 
 export type ServerMessage =
