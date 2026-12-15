@@ -99,7 +99,8 @@ export class VirtualClock {
     if (ran > this.maxEventsPerCall) {
       throw new StallError(`stall: more than ${this.maxEventsPerCall} events without finishing (virtual time ${this.t} ms)`, this.recent());
     }
-    if (this.wallDeadline !== null && (ran & 1023) === 0 && Date.now() > this.wallDeadline) {
+    // Keyed on the TOTAL event count, not this call's: a run made of many short calls must still be caught.
+    if (this.wallDeadline !== null && (this.eventsRun & 255) === 0 && Date.now() > this.wallDeadline) {
       throw new StallError(`stall: wall-clock budget exceeded (virtual time ${this.t} ms, ${this.eventsRun} events)`, this.recent());
     }
   }

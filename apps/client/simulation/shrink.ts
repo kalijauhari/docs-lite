@@ -9,15 +9,23 @@
  * Bounded by `maxRuns` and a wall-clock budget: shrinking is a convenience, never a reason to hang.
  */
 import type { SimConfig, Step } from './plan.js';
-import { runSim } from './world.js';
+import { runSim, type SimResult } from './world.js';
 
-export async function shrink(cfg: SimConfig, plan: Step[], invariant: string, opts: { maxRuns?: number; budgetMs?: number } = {}): Promise<Step[]> {
+export interface ShrinkOptions {
+  maxRuns?: number;
+  budgetMs?: number;
+  /** The runner; injectable so the shrinking algorithm itself can be tested without a full simulation. */
+  run?: (cfg: SimConfig, plan: Step[]) => Promise<Pick<SimResult, 'ok' | 'failure'>>;
+}
+
+export async function shrink(cfg: SimConfig, plan: Step[], invariant: string, opts: ShrinkOptions = {}): Promise<Step[]> {
   const maxRuns = opts.maxRuns ?? 150;
   const deadline = Date.now() + (opts.budgetMs ?? 120_000);
+  const run = opts.run ?? ((c, p) => runSim(c, p));
   let runs = 0;
   const stillFails = async (candidate: Step[]): Promise<boolean> => {
     runs++;
-    const r = await runSim({ ...cfg, steps: candidate.length, wallBudgetMs: 20_000 }, candidate);
+    const r = await run({ ...cfg, steps: candidate.length, wallBudgetMs: 20_000 }, candidate);
     return !r.ok && r.failure!.invariant === invariant;
   };
 
