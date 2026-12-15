@@ -6,7 +6,17 @@
  * stores and relays ops WITHOUT running them through a Doc: an op that would make a
  * client's `apply` throw must never be stored or forwarded.
  */
-import { isSingleCodePoint, isUsableSiteId, type Anchor, type ElementId, type Op, type StateVector } from '@docs-lite/crdt';
+import {
+  idKey,
+  isSingleCodePoint,
+  isUsableSiteId,
+  type Anchor,
+  type ElementId,
+  type Op,
+  type Snapshot,
+  type SnapshotNode,
+  type StateVector,
+} from '@docs-lite/crdt';
 import {
   DOC_ID_PATTERN,
   LIMITS,
@@ -86,6 +96,48 @@ export function validateStateVector(x: unknown): StateVector {
     out[k] = v;
   }
   return { ...out };
+}
+
+/**
+ * Validate a snapshot read back from durable storage (never from a client: clients send ops, not
+ * snapshots). Returns a fresh copy. Beyond field types it checks the invariants `Doc.fromSnapshot`
+ * relies on, so a damaged row fails HERE with a clear message rather than as a bare RangeError (or,
+ * worse, a silently wrong document) deep inside the CRDT:
+ *   - every node id is unique and `id.counter > origin.counter`;
+ *   - every origin is HEAD or appears EARLIER in the node list (document order is a pre-order of the
+ *     insertion tree, so a parent always precedes its children);
+ *   - `clock` is at least the largest element counter (a smaller clock would let this site mint an
+ *     id that already exists).
+ */
+export function validateSnapshot(x: unknown): Snapshot {
+  if (!isObject(x)) return fail('snapshot must be an object');
+  if (x['version'] !== 1) fail('unsupported snapshot version');
+  const clock = isSafeUint(x['clock'], 0) ? x['clock'] : fail('snapshot.clock must be a non-negative integer');
+  const stateVector = validateStateVector(x['stateVector']);
+  const raw = x['nodes'];
+  if (!Array.isArray(raw)) return fail('snapshot.nodes must be an array');
+  const seen = new Set<string>();
+  const nodes: SnapshotNode[] = [];
+  let maxCounter = 0;
+  for (const n of raw) {
+    if (!isObject(n)) return fail('snapshot node must be an object');
+    const id = elementId(n['id'], 'node.id', false);
+    const origin = elementId(n['origin'], 'node.origin', true);
+    const value = n['value'];
+    if (typeof value !== 'string' || !isSingleCodePoint(value)) fail('node.value must be exactly one Unicode code point');
+    if (typeof n['deleted'] !== 'boolean') fail('node.deleted must be a boolean');
+    if (!(id.counter > origin.counter)) fail('node.id.counter must exceed node.origin.counter');
+    const key = idKey(id);
+    if (seen.has(key)) fail(`duplicate node ${id.site}@${id.counter}`);
+    if (!(origin.site === '' && origin.counter === 0) && !seen.has(idKey(origin))) {
+      fail(`node ${id.site}@${id.counter} appears before its origin ${origin.site}@${origin.counter}`);
+    }
+    seen.add(key);
+    if (id.counter > maxCounter) maxCounter = id.counter;
+    nodes.push({ id, origin, value, deleted: n['deleted'] });
+  }
+  if (clock < maxCounter) fail(`snapshot.clock ${clock} is below the largest element counter ${maxCounter}`);
+  return { version: 1, clock, stateVector, nodes };
 }
 
 function anchor(x: unknown, what: string): Anchor {

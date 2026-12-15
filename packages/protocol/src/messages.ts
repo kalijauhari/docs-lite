@@ -221,7 +221,12 @@ export interface PongMessage {
   type: 'pong';
 }
 
-export type ErrorCode = 'room_full' | 'superseded' | 'protocol';
+/**
+ * `room_unavailable`: the server could not load this document from storage (damaged row, schema
+ * mismatch, replay left buffered ops). Only the joining socket is refused; other rooms are unaffected.
+ * The client treats it as a normal server error and its backoff-reconnect applies.
+ */
+export type ErrorCode = 'room_full' | 'superseded' | 'protocol' | 'room_unavailable';
 
 export interface ErrorMessage {
   type: 'error';
