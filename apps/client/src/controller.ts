@@ -174,6 +174,12 @@ export class EditorController {
     const { text, selection } = followSelection(doc, usable, mutate);
     if (text === textBefore) return; // e.g. duplicate or buffered ops: nothing visible changed
     this.publish(selection ?? caretAt(text, cpLength(text)));
+    // The selection just FOLLOWED its anchors, which can re-anchor it: if the element under the caret was
+    // deleted, the caret now sits after its surviving predecessor P, while the cursor we last announced is
+    // still anchored on the tombstone X. A concurrent insert between P and X would then be drawn on the
+    // wrong side of our caret by every peer. So re-announce what we now have (a no-op when unchanged; we
+    // do not rely on the browser firing `selectionchange` for a programmatic caret restore).
+    if (selection && !this.composing) this.collab.setCursor(selectionToCursor(doc, clampToText(selection, text)), false);
   }
 }
 

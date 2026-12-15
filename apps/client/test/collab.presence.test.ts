@@ -572,4 +572,31 @@ describe('controller -> presence wiring (anchors, not indexes)', () => {
     timers.advance(PRESENCE_TRAILING_MS);
     expect(presenceMsgs(sock).at(-1)!.cursor!.head).toEqual(client.doc.anchorAt(6));
   });
+
+
+
+  it('REGRESSION (found by the fuzz): when a remote delete re-anchors MY caret, the new anchor is re-announced', () => {
+    // Without this, peers keep drawing me on the tombstone X while my own caret sits after X's surviving
+    // predecessor; a concurrent insert between the two then lands on the wrong side of my caret for them.
+    const { client, timers, ctrl, ta, sock } = withEditor();
+    ta.type('abc');
+    timers.frame();
+    timers.advance(1000);
+    ta.select(2); // caret between "b" and "c"
+    ctrl.selectionChanged({ ...ta.sel });
+    timers.advance(PRESENCE_TRAILING_MS);
+    const bId = client.doc.anchorAt(2);
+    expect(presenceMsgs(sock).at(-1)!.cursor!.head).toEqual(bId);
+
+    const remote = new Doc('R');
+    remote.applyAll(client.doc.opsSince({})!);
+    const del = remote.deleteRange(1, 1); // delete "b": my caret's anchor is now a tombstone
+    client.wrapRemote(() => void client.doc.applyAll(del));
+    expect(client.doc.text()).toBe('ac');
+    timers.advance(PRESENCE_TRAILING_MS);
+
+    const last = presenceMsgs(sock).at(-1)!.cursor!;
+    expect(last.head).toEqual(client.doc.anchorAt(1)); // "a": a live element, no longer the tombstone
+    expect(last.head).not.toEqual(bId);
+  });
 });

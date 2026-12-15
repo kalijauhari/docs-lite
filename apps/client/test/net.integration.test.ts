@@ -8,6 +8,7 @@
 import fc from 'fast-check';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startRelay, InMemoryStore, type Relay } from '../../server/src/index.js';
+import { utf16ToCp } from '../src/binding.js';
 import { allOnline, convergenceReport, converged, netClient, newPlan, waitUntil, yieldToIo, type NetClient } from './net.js';
 
 let relay: Relay | null = null;
@@ -61,6 +62,7 @@ function randomAction(c: NetClient, rand: () => number): Action {
     const a = Math.floor(rand() * (n + 1));
     const b = rand() < 0.5 ? a : Math.floor(rand() * (n + 1));
     c.ta.selectCp(Math.min(a, b), Math.max(a, b));
+    c.ctrl.selectionChanged(c.ta.sel); // what Editor.tsx does on `selectionchange`
     return `select ${a}..${b}`;
   }
   // rawSet: a change with no beforeinput (drag-drop / undo substitute / extension): replace a random range.
@@ -73,12 +75,80 @@ function randomAction(c: NetClient, rand: () => number): Action {
   return `rawSet [${i},${j}) -> ${JSON.stringify(ins)}`;
 }
 
+// ---------------------------------------------------------------------------
+// Presence invariants
+// ---------------------------------------------------------------------------
+
+/** X's own selection, in code points: what X sees. */
+function ownRange(x: NetClient): { start: number; end: number } {
+  const s = x.ta.sel;
+  return { start: utf16ToCp(x.ta.value, s.start), end: utf16ToCp(x.ta.value, s.end) };
+}
+
+const fmt = (r: { start: number; end: number } | null | undefined): string => (r ? `${r.start}..${r.end}` : String(r));
+
+/**
+ * Independent oracle for "where is this anchor": walk the replica's snapshot (document order, tombstones
+ * included) and count visible elements up to and including the anchor. HEAD = 0; unknown = null.
+ * (Same definition as `Doc.resolveAnchor`, but computed from the public snapshot, not through it.)
+ */
+function oraclePosition(y: NetClient, anchor: { site: string; counter: number }): number | null {
+  if (anchor.site === '' && anchor.counter === 0) return 0;
+  let visible = 0;
+  for (const n of y.client.doc.toSnapshot().nodes) {
+    if (!n.deleted) visible++;
+    if (n.id.site === anchor.site && n.id.counter === anchor.counter) return visible;
+  }
+  return null;
+}
+
+/**
+ * SAFETY, checkable at ANY instant (ops and presence in flight): what Y draws for X is either hidden
+ * (an anchor Y has not received: never snapped) or exactly where Y's own replica puts X's anchors. Never
+ * out of range.
+ */
+function presenceSafetyViolation(y: NetClient): string | null {
+  const doc = y.client.doc;
+  const cursors = y.client.remoteCursors();
+  for (const p of y.client.getState().peers.values()) {
+    if (p.site === y.site || !p.cursor) continue;
+    const got = cursors.get(p.site);
+    const a = oraclePosition(y, p.cursor.anchor);
+    const h = oraclePosition(y, p.cursor.head);
+    if (a === null || h === null) {
+      if (got !== null) return `${y.site} draws ${p.site} at ${fmt(got)} although an anchor is undelivered`;
+      continue;
+    }
+    if (!got) return `${y.site} hides ${p.site} although both anchors are delivered`;
+    if (got.end > doc.length) return `${y.site}: ${p.site} out of range ${fmt(got)} of ${doc.length}`;
+    if (got.start !== Math.min(a, h) || got.end !== Math.max(a, h) || got.head !== h) {
+      return `${y.site}: ${p.site} drawn at ${fmt(got)} head=${got.head}, but its anchors sit at ${a}/${h}`;
+    }
+  }
+  return null;
+}
+
+/** CONVERGENCE: at quiescence every Y draws X exactly where X's own caret is. */
+function presenceMismatch(clients: NetClient[]): string | null {
+  for (const y of clients) {
+    const cursors = y.client.remoteCursors();
+    for (const x of clients) {
+      if (x === y) continue;
+      const got = cursors.get(x.site);
+      const want = ownRange(x);
+      if (!got || got.start !== want.start || got.end !== want.end) return `${y.site} sees ${x.site} at ${fmt(got)}, but ${x.site}'s own selection is ${fmt(want)}`;
+    }
+  }
+  return null;
+}
+
 async function runFuzz(seed: number, steps: number, clientsN: number): Promise<void> {
   relay = await startRelay({ store: new InMemoryStore() });
   const rand = mulberry32(seed);
   live = Array.from({ length: clientsN }, (_, i) => netClient(relay!, `s${i}`));
   live.forEach((c) => c.client.goOnline());
   await allOnline(live);
+  live.forEach((c) => c.ctrl.selectionChanged(c.ta.sel)); // everyone announces a cursor (at the start)
 
   const trace: string[] = [];
   for (let step = 0; step < steps; step++) {
@@ -89,6 +159,8 @@ async function runFuzz(seed: number, steps: number, clientsN: number): Promise<v
       if (x.ta.value !== x.client.doc.text()) {
         throw new Error(`textarea != doc after step ${step} (${trace.at(-1)}) on ${x.site}\nDOM : ${JSON.stringify(x.ta.value)}\ndoc : ${JSON.stringify(x.client.doc.text())}\n${trace.join('\n')}`);
       }
+      const bad = presenceSafetyViolation(x);
+      if (bad) throw new Error(`presence safety violated after step ${step} (${trace.at(-1)}): ${bad}\n${trace.join('\n')}`);
     }
     if (rand() < 0.3) await yieldToIo(); // let remote ops interleave with local typing
   }
@@ -102,6 +174,11 @@ async function runFuzz(seed: number, steps: number, clientsN: number): Promise<v
     expect(c.client.doc.pendingCount()).toBe(0);
     expect(c.violations).toEqual([]);
   }
+
+  // Presence converges too: every replica draws every peer exactly where that peer's own caret is.
+  // Event-driven: re-checked on every client state change (presence arrives on a ~50 ms trailing edge).
+  await waitUntil(live, () => presenceMismatch(live) === null, () => `presence did not converge: ${presenceMismatch(live)}\n${trace.join('\n')}`);
+  for (const y of live) expect(presenceSafetyViolation(y)).toBeNull();
 }
 
 describe('fuzz: random textarea edits -> real binding -> real server -> converge', () => {
