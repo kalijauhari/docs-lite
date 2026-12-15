@@ -216,6 +216,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     const { doc, replayed } = rebuildRoomDoc(docId);
     const room: Room = { docId, doc, clients: new Map(), opsSinceSnapshot: replayed, dirty: new Map(), cancelFlush: null, cancelUnload: null };
     rooms.set(docId, room);
+    log(`room "${docId}" loaded (${replayed} op(s) replayed)`);
     return room;
   }
 
@@ -259,7 +260,10 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     room.cancelUnload?.();
     const unload = (): void => {
       room.cancelUnload = null;
-      if (room.clients.size === 0 && rooms.get(room.docId) === room) rooms.delete(room.docId);
+      if (room.clients.size === 0 && rooms.get(room.docId) === room) {
+        rooms.delete(room.docId);
+        log(`room "${room.docId}" unloaded`);
+      }
     };
     if (idleRoomMs <= 0 || closing) unload();
     else room.cancelUnload = clock.after(unload, idleRoomMs);

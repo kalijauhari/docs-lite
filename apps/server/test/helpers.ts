@@ -28,7 +28,8 @@ export class TestClient {
   private listeners = new Set<() => void>();
 
   constructor(
-    readonly port: number,
+    /** Mutable: a restarted relay listens on a new ephemeral port, and the same client object reconnects to it. */
+    public port: number,
     readonly site: string,
     readonly docId = 'room1',
     readonly name = site,

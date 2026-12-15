@@ -15,6 +15,15 @@ export class ManualScheduler implements Scheduler {
   private t = 0;
   private seq = 0;
   private timers: Timer[] = [];
+  private addWaiters: Array<() => void> = [];
+
+  /**
+   * Resolves the next time ANY timer is scheduled. Lets a test wait, without sleeping, for the server to
+   * have reacted to something (e.g. armed an idle-unload timer after a socket closed).
+   */
+  nextAdded(): Promise<void> {
+    return new Promise((resolve) => this.addWaiters.push(resolve));
+  }
 
   now(): number {
     return this.t;
@@ -31,6 +40,7 @@ export class ManualScheduler implements Scheduler {
   private add(fn: () => void, ms: number, period: number | null): Cancel {
     const timer: Timer = { id: this.seq++, at: this.t + ms, fn, period };
     this.timers.push(timer);
+    for (const w of this.addWaiters.splice(0)) w();
     return () => {
       this.timers = this.timers.filter((x) => x !== timer);
     };
