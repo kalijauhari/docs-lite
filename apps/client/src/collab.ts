@@ -630,6 +630,11 @@ export class CollabClient {
 
   // ------------------------------------------------------------------ presence: outgoing
 
+  /** The cursor this client wants peers to see (what the next/last presence frame carries). Diagnostics/sim. */
+  currentCursor(): CursorState | null {
+    return this.localCursor;
+  }
+
   /**
    * Record where the local caret/selection is (as anchors). `urgent` = caused by the user's own edit:
    * sent on the next frame, right behind the op frame. Otherwise sent on a ~50 ms trailing edge.

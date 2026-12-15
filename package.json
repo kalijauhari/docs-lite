@@ -16,7 +16,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "db:inspect": "npm run db:inspect -w @docs-lite/server --"
+    "db:inspect": "npm run db:inspect -w @docs-lite/server --",
+    "sim": "node --import tsx apps/client/simulation/run.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
