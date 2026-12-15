@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Doc, type Snapshot } from '@docs-lite/crdt';
 import { sameCursorState } from './util.js';
-import { cpLength } from '../src/binding.js';
+import { applyEditStep } from './edit.js';
 import { CollabClient } from '../src/collab.js';
 import { EditorController } from '../src/controller.js';
 import { InMemoryStore, SqliteStore, startRelay, type Store } from '../../server/src/index.js';
@@ -224,41 +224,8 @@ export class World {
     if (s.kind === 'restart') return this.restart(s.downMs, s.snapshotEvery);
     if (s.kind === 'idle') return;
     const c = this.clients[s.client]!;
+    if (applyEditStep(c, s)) return;
     switch (s.kind) {
-      case 'type': {
-        const len = cpLength(c.ta.value);
-        c.ta.selectCp(Math.min(len, Math.floor(s.at * (len + 1))));
-        if (s.text === '\n') c.ta.enter();
-        else if (cpLength(s.text) === 1) c.ta.type(s.text);
-        else c.ta.paste(s.text);
-        return;
-      }
-      case 'erase': {
-        const len = cpLength(c.ta.value);
-        if (len === 0) return;
-        const p = Math.min(len, Math.floor(s.at * (len + 1)));
-        if (s.len === 1 && s.mode === 'backspace') {
-          c.ta.selectCp(p);
-          c.ta.backspace();
-        } else if (s.len === 1 && s.mode === 'forward') {
-          c.ta.selectCp(p);
-          c.ta.deleteForward();
-        } else {
-          const a = Math.min(p, len - 1);
-          c.ta.selectCp(a, Math.min(len, a + s.len));
-          if (s.mode === 'cut') c.ta.cut();
-          else if (s.mode === 'forward') c.ta.deleteForward();
-          else c.ta.backspace();
-        }
-        return;
-      }
-      case 'move': {
-        const len = cpLength(c.ta.value);
-        const a = Math.min(len, Math.floor(s.at * (len + 1)));
-        c.ta.selectCp(a, Math.min(len, a + s.len));
-        c.ctrl.selectionChanged({ ...c.ta.sel });
-        return;
-      }
       case 'offline':
         c.client.goOffline();
         return;
