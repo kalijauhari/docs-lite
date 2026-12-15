@@ -10,11 +10,14 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '.
 const dbPath = process.env['DB_PATH'] ? resolve(process.env['DB_PATH']) : resolve(repoRoot, 'data', 'docs.db');
 
 const port = Number(process.env['PORT'] ?? 3001);
+// Unset -> the relay's default. Mostly a test hook (the crash test needs compaction to happen within a few dozen ops).
+const snapshotEveryOps = process.env['SNAPSHOT_EVERY_OPS'] === undefined ? undefined : Number(process.env['SNAPSHOT_EVERY_OPS']);
 const store = new SqliteStore(dbPath);
 const relay = await startRelay({
   port,
   host: process.env['HOST'] ?? '0.0.0.0',
   store,
+  ...(snapshotEveryOps === undefined ? {} : { snapshotEveryOps }),
   log: (m) => console.log(`[server] ${m}`),
 });
 console.log(`[server] listening on :${relay.port}, database ${dbPath} (journal=${store.journalMode}, synchronous=${store.synchronous})`);
