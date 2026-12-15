@@ -284,3 +284,159 @@ Overlay alignment, per remote peer (use a second tab typing into the same doc):
    after a moment and re-appears when the peer moves.
 6. **Emoji:** a caret after `😀` or a ZWJ family emoji sits after the whole glyph, not inside it.
 7. **Zoom 150%/200%:** carets stay on the right line (labels may be a few px off: known).
+
+## M5: SQLite persistence, snapshots, compaction
+
+### Design
+
+- **One contract, two implementations.** `Store` (`apps/server/src/store.ts`) has `InMemoryStore` and `SqliteStore`. The decision logic is
+  not duplicated: `planAppend` (idempotency / conflict / gap), `checkSnapshotAcceptable`, `behindFloor` and `encodeOp` are shared functions
+  both stores call. The parametrized suite `test/store.contract.ts` runs against both (plus SQLite as `:memory:` and as a WAL file).
+  "Any difference between the two stores is a bug in one of them" is enforced, not just stated.
+- **Schema (user_version = 1).**
+  `ops(doc_id, site, seq, counter, payload, PRIMARY KEY(doc_id, site, seq))` and
+  `snapshots(doc_id PRIMARY KEY, state_vector, payload, created_at)`.
+  - The PK *is* the idempotency key. Replay order is the implicit rowid (live rows only ever get larger rowids, compaction deletes without
+    renumbering, so "appended earlier" == "smaller rowid"). `AUTOINCREMENT` was not needed: it only guarantees that rowids of *deleted*
+    rows are never reused, which nothing here depends on.
+  - **The compaction floor is the snapshot row's `state_vector` column**, not a separate table. The floor and the snapshot that justifies it
+    are written by one statement, so they cannot disagree and "advance the floor" cannot be forgotten. (Mutant 5 shows the suite would
+    notice if it were.) The column duplicates the vector inside the payload; a mismatch is reported as corruption on load.
+  - The durable state vector is *derived* (per site: max(floor, max seq in `ops`)). No counters to keep in sync.
+- **Versioning.** `PRAGMA user_version`. Startup: newer than the code knows -> `StoreError('schema')`, database untouched. Version 0 but
+  already has tables (not our file) -> refuse, untouched. Older -> run `MIGRATIONS[v]` each in its own transaction *including* the version
+  bump, so a crash mid-migration leaves the old version.
+- **Relay is the only place that knows about rooms.**
+  - Load = latest snapshot, then the log tail through `Doc.apply`, then **checks**: `pendingCount() === 0` and replayed state vector ==
+    the store's. Either failing means "the log references an element that is not there" (lost/damaged row).
+  - Any load failure (corrupt row, schema, failed check) -> `error{code:'room_unavailable'}` + close 1013 for **that socket only**, logged
+    loudly (`ERROR room "x" failed to load ...`). It is not cached: fix the row and the next join works. Other rooms and the process are
+    unaffected (tested with two rooms in one DB).
+  - Idle unload: when the last client leaves, `Scheduler.after(idleRoomMs)` (default 30 s, injectable); a rejoin inside the window cancels
+    it and does not touch the store. On `close()` rooms are dropped immediately (no timers left behind: every test asserts `sched.pending === 0`).
+  - `opsSinceSnapshot` is **seeded with the replayed tail length**, so a restart doesn't reset the "snapshot every N ops" counter
+    (otherwise a server that restarts often would never compact).
+- **Order is still persist -> broadcast -> ack**, and the snapshot is taken *after* the ack. The ack must not wait for an O(n) snapshot, and a
+  failing snapshot must not turn an already-true ack into an error. A failed snapshot is logged, the counter is reset (retry after another
+  `snapshotEveryOps`, not on every batch), and the log simply keeps growing. Tested with an injected failure.
+- **The whole op batch goes to the store, duplicates included** (the relay used to pass only the "fresh" ops). Otherwise the store's
+  conflict check could never fire: a client that lost its state and reuses `(site, seq)` with different content is now closed with a
+  protocol error (1008) instead of being silently acked as a "duplicate" whose content was never compared.
+- **Presence never touches the DB.** Nothing in the presence path calls the store. Test: 300 presence messages (with unique marker names) from two
+  clients plus a leave, then the *entire* `ops` and `snapshots` tables (all columns), the state vector and the row counts are identical, and the
+  marker string appears in no stored payload. Mutant 7 (write a snapshot on cursor change) is caught by it.
+- **DB location**: `DB_PATH` env var, default `data/docs.db` **at the repo root** (resolved from the source file's location, not from the cwd:
+  `npm run dev` runs with the workspace dir as cwd and a cwd-relative default would silently create `apps/server/data`). `data/` and `*.db*` are gitignored.
+  `SNAPSHOT_EVERY_OPS` env var exists mainly so the crash test can force compaction within a few dozen ops.
+- **`npm run db:inspect [-- path] [-- --ops]`** prints, per document: op rows, snapshot size/age, the floor, state vector, element/tombstone counts, text.
+  It goes through `SqliteStore` (so it applies the same validation as the server) and a separate read-only connection for the physical facts.
+  Safe while the server runs (WAL).
+
+### Durability choice: `journal_mode=WAL`, `synchronous=FULL`
+
+Ack means "durably stored", so the default is FULL.
+
+- In WAL mode, `synchronous=NORMAL` does **not** fsync the WAL on every commit. A *process* crash is still safe (the OS has the bytes), but a
+  *power loss* can lose the most recent commits (the database stays consistent, it just rolls back to an earlier point). That would be an
+  acked-but-lost op, which this system must never produce.
+- FULL fsyncs the WAL on every commit. Measured here (Windows, NVMe, Node 22, one transaction per 5-op typing burst, 300 commits):
+
+  | synchronous | median | p95 | max |
+  |---|---|---|---|
+  | FULL (default) | 2.37 ms | 3.99 ms | 5.91 ms |
+  | NORMAL | 0.20 ms | 0.67 ms | 2.55 ms |
+
+  ~2 ms per commit is invisible to typing (the client applies edits optimistically and batches; the cost is ack latency, never keystroke latency)
+  but it *is* ~10x on commit throughput and it blocks the event loop (the store is synchronous). The relay batches a client's burst into one
+  transaction, which is what keeps this fine. If a deployment ever needs more throughput the knob is `new SqliteStore(path, {synchronous:'NORMAL'})`;
+  the tradeoff above is the price. The property test uses NORMAL (it is about logic, and thousands of FULL commits would only slow it down).
+- What is and is not tested: the crash test kills the process with SIGKILL, so it proves *process-crash* safety. It cannot prove power-loss
+  safety (the OS page cache survives a process kill). That part rests on SQLite's documented WAL+FULL guarantee, not on a test here.
+
+### Snapshot cost (measured; why `snapshotEveryOps` defaults to 1000)
+
+Snapshot building is **synchronous and O(document size)** (all elements incl. tombstones, not O(ops)): it blocks the event loop for its duration.
+`SqliteStore.saveSnapshot` = serialize + write + delete covered ops, one transaction. 20 % of elements are tombstones in these runs.
+
+| elements | `toSnapshot` | `saveSnapshot` (serialize+write+compact) | `loadSnapshot` (parse+validate) | `Doc.fromSnapshot` | size on disk |
+|---|---|---|---|---|---|
+| 1 000 | 0.5 ms | 7 ms | 7 ms | 2 ms | ~0.6 MiB |
+| 10 000 | 2.7 ms | 74 ms | 29 ms | 48 ms | ~8 MiB |
+| 50 000 | 2.5 ms | 240 ms | 123 ms | 631 ms | ~35 MiB |
+
+Reading it honestly:
+- `toSnapshot` itself is cheap; the cost is JSON serialization + the write. 240 ms stall at 50k characters is a visible hiccup for every
+  room on this process. That is the price of "one process, synchronous store".
+- `Doc.fromSnapshot` is **super-linear** (50k elements: 631 ms vs 48 ms at 10k): `integrate` uses `Array.indexOf` + `splice` per node. Loading a very
+  large document stalls the loop. The fix is an id -> index structure or a balanced tree; listed as a limitation, not done (a 50k-character
+  document is far beyond this project's target).
+- ~700 bytes per element on disk (JSON, field names repeated, tombstones kept). Compact binary encoding / run-length merging would cut this a lot.
+- Default 1000: for a typical document a snapshot every 1000 ops costs single-digit ms, and keeps the replay tail (and log size) bounded to ~1000 rows.
+  Snapshot cost depends on *document size*, not on `snapshotEveryOps`, so a large document wants a *larger* interval, not a smaller one.
+
+### Bugs / surprises found while building M5 (worth telling in an interview)
+
+1. **The old in-memory store was less strict than the real one would have been.** It trusted `appendOps` input blindly (no comparison of duplicates),
+   computed the floor as a per-site max, returned `[]` for an unknown doc and let `saveSnapshot` raise the stored state vector. Writing the contract suite
+   first exposed all of these; the fix was to extract one planner and make the *snapshot-ahead-of-the-log* case an error in both.
+2. **The relay never let the store see duplicates**, so "conflicting duplicate" was dead code in the real path. Found when wiring the conflict check to
+   the relay: sending only `fresh` ops to `appendOps` made a reused `(site, seq)` with different content look like a harmless duplicate.
+3. **Idle-unload broke every presence test** (`sched.pending` was 1 at teardown): the room's unload timer outlived the relay. Fixed with a `closing` flag so
+   shutdown unloads at once instead of arming a timer. Good catch by an assertion that exists precisely for this ("shutdown cancelled every timer").
+4. **A test race, not a server bug:** `client.close()` resolves when the *client* sees the close, which can be before the *server's* close handler has run.
+   Asserting `roomCount()` right after produced "expected 1 to be 0". The fix is event-driven (`leave()` waits for the server's reaction: the unload timer
+   being armed, or the "unloaded" log line), not a sleep.
+5. **Crash test, first version was flaky (4 of 5 runs failed) and the cause was my kill condition, not the server.** I killed after "N acks in total". The relay
+   drains one socket's backlog before the next, so one client could be 30 acks ahead while another had none, and the assertion "every client has something
+   acked" failed. Fixed by waiting until *every* client has made progress, then killing while the rest of the backlog is still in flight (10/10 runs pass).
+6. **`tsx`'s CLI spawns a second process.** Killing the wrapper would leave the real server running (and holding the DB open). The crash test therefore runs
+   `node --import tsx src/main.ts`, a single process, and asserts `signalCode === 'SIGKILL'`.
+
+### Tests added in M5 (counts at the end of M5)
+
+Full run on Node 22: **525 passed, 0 failed, 19 files**. New in M5: `store.memory` 28, `store.sqlite` 88 (contract x2 + SQLite specifics),
+`validateSnapshot` 31, `persistence.integration` 25, `crash.integration` 1, `store.property` 3.
+(Do not count from `--reporter=verbose`: it prints slow tests twice. Use `--reporter=json`.)
+
+- **Property test** (`store.property.test.ts`): random commands over 3 replicas (insert, delete, flush outbox to the server, pull, compact, restart, redeliver duplicates)
+  - three generators: general, compaction-heavy, long-offline. After **every step** it compares InMemoryStore, SqliteStore (real file) and an independent oracle
+  (the list of accepted ops + per-site floor, sharing no code with either store) on 7+ probe state vectors. `opsSince` must be `null` (iff behind the floor)
+  or *exactly* the missing ops in arrival order. After every `restart` the rebuilt document must equal the pre-restart snapshot, tombstones and clock included.
+  At the end all replicas, the server Doc and a final reload must agree.
+
+### Mutants (M5): all seven required mutants killed
+
+Each applied alone, suite run, restored with `git checkout`, `git status` clean afterwards.
+
+| # | Mutant | Killed by |
+|---|---|---|
+| 1 | `planAppend` ignores a conflicting duplicate (`if (false && ...)`) | contract suite (both stores, 4 failures in sqlite files + 2 in memory) + relay conflict test |
+| 2 | Ack sent *before* `appendOps` | persistence "a batch whose persist FAILS is never acked" |
+| 3 | `saveSnapshot` deletes covered ops but never writes the snapshot row | SQLite atomicity + contract + property + integration tests |
+| 4 | `loadSnapshot` drops tombstones | property test (12 failures) + restart tests |
+| 5 | `behindFloor` always false (floor never honoured: a partial diff is served) | contract, property, relay and persistence tests (20 failures) |
+| 6 | Replay skips the log tail when a snapshot exists | persistence "restart replays exactly the tail" |
+| 7 | Presence change writes a snapshot to the store | "presence never touches the database" + the presence CountingStore test |
+
+Surprise worth noting: mutant 2 (ack before commit) is caught by *one* test, and only because that test makes the commit fail. A test that only checks
+the happy path cannot distinguish "ack then persist" from "persist then ack" because both complete within one synchronous handler. The failing-commit test
+is what gives the ordering claim teeth.
+
+### Known limitations (M5)
+
+- **Tombstone growth.** Tombstones are never collected; snapshots and replay cost grow with every character ever typed, not with the visible text.
+  GC needs *causal stability*: a tombstone may be dropped only when every replica (including offline ones that may still reference it as an origin or
+  cursor anchor) has seen the delete. With unbounded-offline clients and no membership list the server cannot know that, so GC is deliberately not done.
+- **Snapshot size / cost** is O(elements) and JSON-encoded (table above); the stall is on the event loop.
+- **Single process.** One relay process per database file. The in-memory room map + SQLite assume nothing else writes the same rows. Scaling out would
+  need a shared pub/sub for broadcast and per-document ownership (one process owns a room at a time) or an async store with a per-document queue.
+  Two processes on one file would not corrupt SQLite, but the relay's check-then-append of seqs and the in-memory `Doc` would diverge.
+- **Event-loop blocking** during snapshot, room load (`Doc.fromSnapshot` super-linear, see above) and every FULL-synchronous commit.
+- **No power-loss test** (only process-kill). See durability section.
+- **No migrations beyond v1** exist yet; the machinery (ordered `MIGRATIONS`, transactional bump, refuse-newer) is tested, but only with the v1 step.
+- **A room that fails to load is refused, not repaired.** There is no repair tool; `db:inspect` shows what is damaged.
+
+### Manual checks (see the milestone report for exact steps)
+
+Persistence by hand: type in two tabs, Ctrl+C the server, restart, reload; kill hard with `taskkill /F` mid-typing; go offline in a tab, edit,
+restart the server, go online; and look inside the file with `npm run db:inspect`.
