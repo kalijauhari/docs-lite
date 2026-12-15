@@ -83,6 +83,8 @@ export interface RelayOptions {
   /** 0 = pick an ephemeral port (tests). */
   port?: number;
   host?: string;
+  /** false = do not listen on a port; connections come in only through `relay.attach()` (the simulator). Default true. */
+  listen?: boolean;
   /** Write a snapshot (and compact the log) after this many new ops per room. 0 = never. */
   snapshotEveryOps?: number;
   /** Drop a room's in-memory Doc this long after its last client leaves. 0 = immediately. */
@@ -94,6 +96,26 @@ export interface RelayOptions {
   scheduler?: Scheduler;
 }
 
+/**
+ * The only things the relay needs from a connection. `ws` sockets are adapted to it below; the simulator
+ * (apps/client/simulation) supplies its own, so the REAL relay logic runs under a virtual network and clock.
+ */
+export interface RelaySocket {
+  readonly isOpen: boolean;
+  send(data: string): void;
+  close(code: number, reason: string): void;
+  /** Hard stop, no closing handshake (shutdown). */
+  terminate(): void;
+}
+
+/** What a transport calls on the relay for one attached socket. */
+export interface RelayConnection {
+  /** One frame arrived (`isBinary` frames are refused). */
+  message(data: string, isBinary: boolean): void;
+  /** The socket is gone (clean close, reset, or timeout). Idempotent. */
+  closed(): void;
+}
+
 export interface Relay {
   readonly port: number;
   readonly store: Store;
@@ -102,11 +124,15 @@ export interface Relay {
   readonly app: express.Express;
   /** Number of rooms currently loaded in memory. */
   roomCount(): number;
+  /** Presence rows currently held for `docId` (RAM only; empty if the room is not loaded). Diagnostics/tests. */
+  peers(docId: string): PeerInfo[];
+  /** Serve a connection that did not come through the built-in WebSocket server. */
+  attach(socket: RelaySocket): RelayConnection;
   close(): Promise<void>;
 }
 
 interface ClientConn {
-  ws: WebSocket;
+  ws: RelaySocket;
   room: Room | null;
   site: string;
   name: string;
@@ -175,8 +201,8 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   const http = createHttpServer(app);
   const wss = new WebSocketServer({ server: http, path: '/ws', maxPayload: LIMITS.maxMessageBytes });
 
-  function send(ws: WebSocket, msg: ServerMessage): void {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  function send(ws: RelaySocket, msg: ServerMessage): void {
+    if (ws.isOpen) ws.send(JSON.stringify(msg));
   }
 
   /**
@@ -454,48 +480,62 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     }
   }, lim.heartbeatIntervalMs);
 
-  wss.on('connection', (ws) => {
+  /** Serve one connection, whatever carries it (a `ws` socket, or the simulator's). */
+  function attach(ws: RelaySocket): RelayConnection {
     const now = clock.now();
     const conn: ClientConn = {
       ws, room: null, site: '', name: '', color: '', cursor: null,
       lastSeen: now, winStart: now, winCount: 0, overWindows: 0,
     };
     conns.add(conn);
-
-    ws.on('message', (data: RawData, isBinary: boolean) => {
-      conn.lastSeen = clock.now();
-      try {
-        if (isBinary) throw new ProtocolError('binary frames are not supported');
-        handleMessage(conn, parseClientMessage(data.toString()));
-      } catch (err) {
-        if (err instanceof ProtocolError) {
-          log(`protocol error: ${err.message}`);
-          send(ws, { type: 'error', code: 'protocol', message: err.message });
-          ws.close(err.message.startsWith('binary') ? WS_CLOSE_UNSUPPORTED : CLOSE.policy, err.message.slice(0, 100));
-        } else {
-          log(`internal error: ${String(err)}`);
-          ws.close(WS_CLOSE_INTERNAL, 'internal error');
+    return {
+      message(data, isBinary) {
+        conn.lastSeen = clock.now();
+        try {
+          if (isBinary) throw new ProtocolError('binary frames are not supported');
+          handleMessage(conn, parseClientMessage(data));
+        } catch (err) {
+          if (err instanceof ProtocolError) {
+            log(`protocol error: ${err.message}`);
+            send(ws, { type: 'error', code: 'protocol', message: err.message });
+            ws.close(err.message.startsWith('binary') ? WS_CLOSE_UNSUPPORTED : CLOSE.policy, err.message.slice(0, 100));
+          } else {
+            log(`internal error: ${String(err)}`);
+            ws.close(WS_CLOSE_INTERNAL, 'internal error');
+          }
         }
-      }
+      },
+      closed() {
+        conns.delete(conn);
+        dropConn(conn);
+      },
+    };
+  }
+
+  wss.on('connection', (socket: WebSocket) => {
+    const rc = attach({
+      get isOpen() {
+        return socket.readyState === WebSocket.OPEN;
+      },
+      send: (data) => socket.send(data),
+      close: (code, reason) => socket.close(code, reason),
+      terminate: () => socket.terminate(),
     });
-    ws.on('close', () => {
-      conns.delete(conn);
-      dropConn(conn);
-    });
-    ws.on('error', (err) => log(`socket error: ${err.message}`));
+    socket.on('message', (data: RawData, isBinary: boolean) => rc.message(data.toString(), isBinary));
+    socket.on('close', () => rc.closed());
+    socket.on('error', (err) => log(`socket error: ${err.message}`));
   });
 
   return new Promise<Relay>((resolve, reject) => {
-    http.once('error', reject);
-    http.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', () => {
-      http.off('error', reject);
-      const port = (http.address() as AddressInfo).port;
+    const ready = (port: number): void =>
       resolve({
         port,
         store,
         http,
         app,
         roomCount: () => rooms.size,
+        peers: (docId) => [...(rooms.get(docId)?.clients.values() ?? [])].map(peerInfo),
+        attach,
         close: () =>
           new Promise<void>((done) => {
             closing = true;
@@ -504,6 +544,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
               room.cancelFlush?.();
               room.cancelUnload?.();
             }
+            for (const c of [...conns]) c.ws.terminate();
             for (const c of wss.clients) c.terminate();
             wss.close(() => {
               http.close(() => {
@@ -514,6 +555,11 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
             });
           }),
       });
+    if (opts.listen === false) return ready(0);
+    http.once('error', reject);
+    http.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', () => {
+      http.off('error', reject);
+      ready((http.address() as AddressInfo).port);
     });
   });
 }
