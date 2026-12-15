@@ -1,4 +1,4 @@
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { safeColor, type PeerTable } from './presence.js';
 
 /** localStorage key for the user's chosen display name. */
@@ -42,6 +42,9 @@ export function OnlineList({
   const shownName = me?.name ?? fallbackName;
   const [draft, setDraft] = useState(shownName);
   const [editing, setEditing] = useState(false);
+  // Escape calls blur(), which runs `commit` synchronously with the STALE draft (state updates are not
+  // applied yet). This flag makes that blur a cancel instead of a rename.
+  const cancelled = useRef(false);
 
   // Follow the server's version (sanitized, or changed elsewhere) unless the user is mid-edit.
   useEffect(() => {
@@ -50,6 +53,11 @@ export function OnlineList({
 
   const commit = (): void => {
     setEditing(false);
+    if (cancelled.current) {
+      cancelled.current = false;
+      setDraft(shownName);
+      return;
+    }
     const next = draft.trim();
     if (next === '' || next === shownName) {
       setDraft(shownName);
@@ -77,8 +85,7 @@ export function OnlineList({
             onKeyDown={(e) => {
               if (e.key === 'Enter') e.currentTarget.blur();
               if (e.key === 'Escape') {
-                setDraft(shownName);
-                setEditing(false);
+                cancelled.current = true;
                 e.currentTarget.blur();
               }
             }}
