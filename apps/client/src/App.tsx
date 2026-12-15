@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useState, type JSX } from 'react';
 import { Editor } from './Editor.js';
+import { OnlineList, loadStoredName, storeName } from './OnlineList.js';
 import { useCollab } from './useCollab.js';
 
 /** `/doc/:id` -> id, or null for any other path. Mirrors the server's docId charset. */
@@ -16,10 +17,10 @@ export function randomDocId(): string {
 const NAMES = ['Ada', 'Grace', 'Alan', 'Edsger', 'Barbara', 'Donald', 'Margaret', 'Linus'];
 
 function DocPage({ docId }: { docId: string }): JSX.Element {
-  const [name] = useState(() => NAMES[Math.floor(Math.random() * NAMES.length)]!);
-  const collab = useCollab({ docId, name, color: '#3b82d4' });
+  const [name] = useState(() => loadStoredName() ?? NAMES[Math.floor(Math.random() * NAMES.length)]!);
+  const collab = useCollab({ docId, name });
   const { status } = collab;
-  const online = status.status === 'online';
+  const offline = status.status === 'offline' || status.status === 'superseded';
 
   return (
     <div className="page">
@@ -32,18 +33,32 @@ function DocPage({ docId }: { docId: string }): JSX.Element {
         <span className="muted" data-testid="unacked">
           {status.unacked} unsynced
         </span>
-        <button type="button" onClick={() => (status.status === 'offline' ? collab.goOnline() : collab.goOffline())}>
-          {status.status === 'offline' ? 'Go online' : 'Go offline'}
+        <button type="button" onClick={() => (offline ? collab.goOnline() : collab.goOffline())}>
+          {offline ? 'Go online' : 'Go offline'}
         </button>
-        <span className="muted">you: {name}</span>
-        {!online && status.status !== 'offline' && <span className="muted">reconnecting (attempt {status.attempt})</span>}
+        {status.status === 'connecting' && <span className="muted">reconnecting (attempt {status.attempt})</span>}
         {status.lastError && (
           <span className="error" role="alert">
             {status.lastError}
           </span>
         )}
       </header>
-      <Editor controller={collab.controller} view={collab.view} />
+      <div className="workspace">
+        <Editor
+          controller={collab.controller}
+          view={collab.view}
+          presence={{ peers: status.peers, cursors: collab.cursors, text: collab.docText, selfSite: collab.site }}
+        />
+        <OnlineList
+          peers={status.peers}
+          selfSite={collab.site}
+          fallbackName={name}
+          onRename={(n) => {
+            storeName(n);
+            collab.setName(n);
+          }}
+        />
+      </div>
     </div>
   );
 }

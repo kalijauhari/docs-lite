@@ -14,6 +14,7 @@ export const testTimers: Timers = {
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
   nextFrame: (fn) => queueMicrotask(fn),
+  now: () => Date.now(),
 };
 
 export interface SocketPlan {
@@ -87,7 +88,7 @@ export function netClient(relay: Relay, site: string, docId = 'doc', plan: Socke
     docId,
     site,
     name: site,
-    color: '#000',
+   
     createSocket: (url) => new RecordingSocket(url, plan),
     timers: testTimers,
     random: () => 0, // reconnect immediately; backoff itself is unit-tested with fake timers

@@ -12,7 +12,7 @@ function setup(over: Partial<ConstructorParameters<typeof CollabClient>[0]> = {}
     docId: 'room',
     site: 'A',
     name: 'Ann',
-    color: '#000',
+   
     createSocket: f.create,
     timers,
     random: () => 0.5,

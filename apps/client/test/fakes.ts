@@ -46,15 +46,38 @@ export class FakeSocket implements SocketLike {
 
 export class ManualTimers implements Timers {
   private nextId = 1;
-  private timeouts = new Map<number, { fn: () => void; ms: number }>();
+  private timeouts = new Map<number, { fn: () => void; ms: number; at: number }>();
   private frames: Array<() => void> = [];
+  private clock = 0;
   readonly scheduledDelays: number[] = [];
+
+  now(): number {
+    return this.clock;
+  }
 
   setTimeout(fn: () => void, ms: number): unknown {
     const id = this.nextId++;
-    this.timeouts.set(id, { fn, ms });
+    this.timeouts.set(id, { fn, ms, at: this.clock + ms });
     this.scheduledDelays.push(ms);
     return id;
+  }
+
+  /**
+   * Advance the clock, firing every timeout that falls due (in due-time order, ties by creation order).
+   * Timeouts scheduled by a callback that also fall due inside the window are fired too.
+   * Frames are NOT run: call `frame()` for those (they model a render/batching boundary).
+   */
+  advance(ms: number): void {
+    const target = this.clock + ms;
+    for (;;) {
+      let next: [number, { fn: () => void; at: number }] | undefined;
+      for (const e of this.timeouts) if (e[1].at <= target && (!next || e[1].at < next[1].at)) next = e;
+      if (!next) break;
+      this.timeouts.delete(next[0]);
+      this.clock = Math.max(this.clock, next[1].at);
+      next[1].fn();
+    }
+    this.clock = target;
   }
   clearTimeout(handle: unknown): void {
     this.timeouts.delete(handle as number);

@@ -22,10 +22,34 @@
  * ## Reconnect
  * Exponential backoff with FULL jitter (`random() * min(max, base * 2^attempt)`), reset to zero when
  * a join succeeds (first ack). Going offline manually (`goOffline`) stops reconnecting.
+ * A close with 1008 + SUPERSEDED_REASON means another connection took over this site id: we must NOT
+ * reconnect (the two would evict each other forever). Status becomes `superseded` and we stay offline
+ * until the user explicitly calls `goOnline()`.
  *
  * ## Holding remote changes (IME composition)
  * While `pauseRemote()` is in effect, incoming `op`/`sync` payloads are queued and applied, in
  * order, by `resumeRemote()`. Acks are still processed. This keeps the textarea stable mid-composition.
+ *
+ * ## Presence (ephemeral; never touches the outbox, the state vector or the doc)
+ *  - Outgoing: `setCursor` / `setName` record the desired state and arm a throttled send. A send
+ *    ALWAYS flushes the outbox first, so on the wire a client's presence follows every op it was
+ *    produced after (the server preserves per-socket order; see the protocol header).
+ *      * selection-only change: trailing edge, PRESENCE_TRAILING_MS after the first change;
+ *      * change caused by the user's own edit (`urgent`): next frame, i.e. batched with the op frame;
+ *      * both are spaced >= PRESENCE_MIN_GAP_MS apart so we stay under the server's per-second limit
+ *        (it DROPS excess, and a dropped final position would leave a stale remote cursor).
+ *  - Incoming: the peer table is maintained here (`full` replaces, upserts merge, `leave` removes).
+ *    It is wiped on every disconnect, so a cursor can never outlive the connection that reported it.
+ *    After a (re)join the current cursor is re-sent once.
+ *  - `remoteCursors()` resolves every peer's anchors against the CURRENT doc. It is memoised on
+ *    (peer table, docRev), and `docRev` is bumped by EVERY document change, local or remote, so a
+ *    cursor is re-resolved when ops arrive after the presence message, not only when presence does.
+ *
+ * ## Heartbeat
+ * While joined we `ping` every heartbeatIntervalMs. ANY inbound frame proves the link is alive (a big
+ * `sync` queued ahead of the `pong` must not make a healthy connection look dead). If nothing at all
+ * arrives within heartbeatTimeoutMs of a ping, the socket is considered half-open: we abandon it
+ * immediately (a half-open WebSocket may take minutes to report `close`) and reconnect.
  *
  * ## Known limitation
  * The site id is fresh per page load, so a reload loses unsynced offline edits. If the server loses
@@ -33,7 +57,18 @@
  * hold cannot be served; that is surfaced in `lastError` rather than hidden.
  */
 import { Doc, type Op } from '@docs-lite/crdt';
-import { LIMITS, PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from '@docs-lite/protocol';
+import {
+  CLOSE,
+  HEARTBEAT_REASON,
+  LIMITS,
+  PROTOCOL_VERSION,
+  SUPERSEDED_REASON,
+  type ClientMessage,
+  type ClientPresenceMessage,
+  type CursorState,
+  type ServerMessage,
+} from '@docs-lite/protocol';
+import { EMPTY_PEERS, applyPresenceMessage, removePeer, resolvePeers, type PeerRange, type PeerTable } from './presence.js';
 
 export interface SocketLike {
   readyState: number;
@@ -52,6 +87,8 @@ export interface Timers {
   clearTimeout(handle: unknown): void;
   /** Run `fn` on the next "frame" (batching boundary). */
   nextFrame(fn: () => void): void;
+  /** Milliseconds on a monotonic-enough clock (presence send spacing). */
+  now(): number;
 }
 
 export const realTimers: Timers = {
@@ -59,9 +96,17 @@ export const realTimers: Timers = {
   clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
   // ~one animation frame, but unlike requestAnimationFrame it still fires in a background tab.
   nextFrame: (fn) => void setTimeout(fn, 16),
+  now: () => Date.now(),
 };
 
-export type ConnStatus = 'connecting' | 'online' | 'offline';
+/** Trailing-edge delay for selection-only presence changes. */
+export const PRESENCE_TRAILING_MS = 50;
+/** Minimum spacing between two presence frames (25/s, safely under LIMITS.presencePerSecond). */
+export const PRESENCE_MIN_GAP_MS = 40;
+/** Close code the client uses when it abandons a silent connection. */
+export const CLIENT_CLOSE_NO_PONG = 4001;
+
+export type ConnStatus = 'connecting' | 'online' | 'offline' | 'superseded';
 
 export interface CollabState {
   status: ConnStatus;
@@ -72,21 +117,38 @@ export interface CollabState {
   attempt: number;
   /** Bumped every time remote data changed the document, so event-driven waiters can wake up. */
   remoteRev: number;
+  /** Bumped on EVERY document change (local or remote). Remote cursors are re-resolved against it. */
+  docRev: number;
+  /** Everyone the server last told us about, ourselves included. Empty while disconnected. */
+  peers: PeerTable;
 }
 
 export interface CollabOptions {
   url: string;
   docId: string;
   site: string;
+  /** Requested display name. The server sanitizes it and echoes the result back in `peers`. */
   name: string;
-  color: string;
   createSocket: (url: string) => SocketLike;
   timers?: Timers;
   random?: () => number;
   backoffBaseMs?: number;
   backoffMaxMs?: number;
+  /** Ping period while joined (default LIMITS.heartbeatIntervalMs). */
+  heartbeatIntervalMs?: number;
+  /** Abandon the socket if nothing arrives this long after a ping (default LIMITS.heartbeatTimeoutMs). */
+  heartbeatTimeoutMs?: number;
   /** Start connecting immediately (default true). */
   autoConnect?: boolean;
+}
+
+function sameAnchor(a: { site: string; counter: number }, b: { site: string; counter: number }): boolean {
+  return a.site === b.site && a.counter === b.counter;
+}
+
+export function sameCursor(a: CursorState | null, b: CursorState | null): boolean {
+  if (a === null || b === null) return a === b;
+  return sameAnchor(a.head, b.head) && sameAnchor(a.anchor, b.anchor);
 }
 
 export class CollabClient {
@@ -102,6 +164,8 @@ export class CollabClient {
   private readonly random: () => number;
   private readonly baseMs: number;
   private readonly maxMs: number;
+  private readonly heartbeatMs: number;
+  private readonly heartbeatTimeoutMs: number;
   private ws: SocketLike | null = null;
   private joined = false;
   private wantOnline = true;
@@ -114,15 +178,44 @@ export class CollabClient {
   private paused = false;
   private heldRemote: Array<() => void> = [];
   private listeners = new Set<() => void>();
-  private state: CollabState = { status: 'offline', unacked: 0, lastError: null, attempt: 0, remoteRev: 0 };
+  private state: CollabState = {
+    status: 'offline',
+    unacked: 0,
+    lastError: null,
+    attempt: 0,
+    remoteRev: 0,
+    docRev: 0,
+    peers: EMPTY_PEERS,
+  };
+
+  // --- heartbeat
+  private beatHandle: unknown = null;
+  private pongHandle: unknown = null;
+
+  // --- presence (outgoing)
+  private name: string;
+  private nameDirty = false;
+  private localCursor: CursorState | null = null;
+  /** What the server last heard on THIS connection. `undefined` = nothing yet. */
+  private lastSentCursor: CursorState | null | undefined = undefined;
+  private lastPresenceAt = -Infinity;
+  private presenceGen = 0;
+  private presenceDueAt: number | null = null;
+  private presenceHandle: unknown = null;
+
+  // --- presence (incoming), memoised resolution
+  private cursorMemo: { peers: PeerTable; docRev: number; value: ReadonlyMap<string, PeerRange | null> } | null = null;
 
   constructor(private readonly opts: CollabOptions) {
     this.site = opts.site;
+    this.name = opts.name;
     this.doc = new Doc(opts.site);
     this.timers = opts.timers ?? realTimers;
     this.random = opts.random ?? Math.random;
     this.baseMs = opts.backoffBaseMs ?? 250;
     this.maxMs = opts.backoffMaxMs ?? 10_000;
+    this.heartbeatMs = opts.heartbeatIntervalMs ?? LIMITS.heartbeatIntervalMs;
+    this.heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? LIMITS.heartbeatTimeoutMs;
     if (opts.autoConnect ?? true) this.open();
   }
 
@@ -139,7 +232,17 @@ export class CollabClient {
 
   private set(patch: Partial<CollabState>): void {
     const next = { ...this.state, ...patch, unacked: this.outbox.length };
-    if (next.status === this.state.status && next.unacked === this.state.unacked && next.lastError === this.state.lastError && next.attempt === this.state.attempt && next.remoteRev === this.state.remoteRev) return;
+    const prev = this.state;
+    if (
+      next.status === prev.status &&
+      next.unacked === prev.unacked &&
+      next.lastError === prev.lastError &&
+      next.attempt === prev.attempt &&
+      next.remoteRev === prev.remoteRev &&
+      next.docRev === prev.docRev &&
+      next.peers === prev.peers
+    )
+      return;
     this.state = next;
     for (const l of [...this.listeners]) l();
   }
@@ -155,7 +258,7 @@ export class CollabClient {
   localOps(ops: readonly Op[]): void {
     if (ops.length === 0) return;
     this.outbox.push(...ops);
-    this.set({});
+    this.set({ docRev: this.state.docRev + 1 });
     this.scheduleFlush();
   }
 
@@ -194,18 +297,19 @@ export class CollabClient {
     this.joined = false;
     ws.onopen = () => {
       if (ws !== this.ws) return;
+      this.nameDirty = false; // the join below carries the current name
       this.send({
         type: 'join',
         v: PROTOCOL_VERSION,
         docId: this.opts.docId,
         site: this.site,
-        name: this.opts.name,
-        color: this.opts.color,
+        name: this.name,
         stateVector: this.doc.stateVector(),
       });
     };
     ws.onmessage = (ev) => {
       if (ws !== this.ws) return;
+      this.heardFromServer();
       try {
         if (typeof ev.data !== 'string') throw new Error('non-text frame from server');
         this.handle(JSON.parse(ev.data) as ServerMessage);
@@ -216,18 +320,40 @@ export class CollabClient {
     ws.onerror = () => {
       /* a close event always follows; handled there */
     };
-    ws.onclose = (ev) => {
-      if (ws !== this.ws) return;
-      this.ws = null;
-      this.joined = false;
-      const note = ev.code !== 1000 && ev.code !== 1005 ? `connection closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})` : null;
-      if (!this.wantOnline || this.destroyed) {
-        this.set({ status: 'offline', ...(note && !this.state.lastError ? { lastError: note } : {}) });
-        return;
-      }
-      this.set({ status: 'connecting', ...(note && !this.state.lastError ? { lastError: note } : {}) });
-      this.scheduleReconnect();
-    };
+    ws.onclose = (ev) => this.onSocketClosed(ws, ev);
+  }
+
+  /** Single place where a connection ends (server close, network drop, or our own heartbeat abandon). */
+  private onSocketClosed(ws: SocketLike, ev: { code: number; reason: string }): void {
+    if (ws !== this.ws) return; // a stale socket (already replaced or abandoned)
+    this.ws = null;
+    this.joined = false;
+    this.stopHeartbeat();
+    this.cancelPresenceTimer();
+    // Remote cursors must not outlive the connection that reported them. The next `full` list repopulates.
+    const wipe = { peers: EMPTY_PEERS };
+
+    if (ev.code === CLOSE.policy && ev.reason === SUPERSEDED_REASON) {
+      // Another connection took over our site id. Reconnecting would evict THAT one, which would
+      // reconnect and evict us, forever. Stay offline, say why, and let the user decide.
+      this.wantOnline = false;
+      this.clearRetry();
+      this.set({
+        ...wipe,
+        status: 'superseded',
+        lastError: 'This document was opened elsewhere with the same identity, so this tab went offline. Go online to take over.',
+      });
+      return;
+    }
+
+    const note = ev.code !== 1000 && ev.code !== 1005 ? `connection closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})` : null;
+    const errorPatch = note && !this.state.lastError ? { lastError: note } : {};
+    if (!this.wantOnline || this.destroyed) {
+      this.set({ ...wipe, status: 'offline', ...errorPatch });
+      return;
+    }
+    this.set({ ...wipe, status: 'connecting', ...errorPatch });
+    this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
@@ -241,22 +367,26 @@ export class CollabClient {
     }, delay);
   }
 
-  /** Leave the network (demo "offline" toggle). Local edits keep working and queue in the outbox. */
-  goOffline(): void {
-    this.wantOnline = false;
+  private clearRetry(): void {
     if (this.retryHandle !== null) {
       this.timers.clearTimeout(this.retryHandle);
       this.retryHandle = null;
     }
+  }
+
+  /** Leave the network (demo "offline" toggle). Local edits keep working and queue in the outbox. */
+  goOffline(): void {
+    this.wantOnline = false;
+    this.clearRetry();
     const ws = this.ws;
     if (ws) ws.close(1000, 'going offline');
-    else this.set({ status: 'offline' });
+    else this.set({ status: 'offline', peers: EMPTY_PEERS });
   }
 
   goOnline(): void {
     if (this.destroyed) return;
     this.wantOnline = true;
-    this.set({ attempt: 0 });
+    this.set({ attempt: 0, ...(this.state.status === 'superseded' ? { lastError: null } : {}) });
     if (!this.ws) this.open();
   }
 
@@ -264,6 +394,50 @@ export class CollabClient {
     this.goOffline();
     this.destroyed = true;
     this.listeners.clear();
+  }
+
+  // ------------------------------------------------------------------ heartbeat
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.beatHandle = this.timers.setTimeout(() => this.beat(), this.heartbeatMs);
+  }
+
+  private beat(): void {
+    this.beatHandle = null;
+    const ws = this.ws;
+    if (!ws || !this.joined || ws.readyState !== WS_OPEN) return;
+    this.send({ type: 'ping' });
+    // One outstanding deadline at a time: it is cleared by ANY inbound frame.
+    this.pongHandle ??= this.timers.setTimeout(() => this.onNoPong(), this.heartbeatTimeoutMs);
+    this.beatHandle = this.timers.setTimeout(() => this.beat(), this.heartbeatMs);
+  }
+
+  private heardFromServer(): void {
+    if (this.pongHandle !== null) {
+      this.timers.clearTimeout(this.pongHandle);
+      this.pongHandle = null;
+    }
+  }
+
+  private onNoPong(): void {
+    this.pongHandle = null;
+    const ws = this.ws;
+    if (!ws) return;
+    // Treat the connection as closed NOW. A half-open socket's own `close` event can take minutes, so
+    // we must not wait for it: route through the normal close path first, then ask the socket to go.
+    this.onSocketClosed(ws, { code: CLIENT_CLOSE_NO_PONG, reason: HEARTBEAT_REASON });
+    try {
+      ws.close(CLIENT_CLOSE_NO_PONG, HEARTBEAT_REASON);
+    } catch {
+      /* already dead */
+    }
+  }
+
+  private stopHeartbeat(): void {
+    if (this.beatHandle !== null) this.timers.clearTimeout(this.beatHandle);
+    if (this.pongHandle !== null) this.timers.clearTimeout(this.pongHandle);
+    this.beatHandle = this.pongHandle = null;
   }
 
   // ------------------------------------------------------------------ server messages
@@ -286,8 +460,13 @@ export class CollabClient {
           // First ack of a connection: the join succeeded. Resend everything the server lacks.
           this.joined = true;
           this.sentUpTo = msg.seq;
+          this.lastSentCursor = undefined;
           this.set({ status: 'online', lastError: null, attempt: 0 });
           this.flush();
+          this.startHeartbeat();
+          // Re-announce where our cursor is. ALWAYS, even when it is null: a superseded connection's
+          // cursor survives on the server, and a stale one must be overwritten (null clears it).
+          this.sendPresenceNow();
         }
         break;
       case 'resync': {
@@ -306,9 +485,13 @@ export class CollabClient {
         this.set({ lastError: `server error: ${msg.message}` });
         break;
       case 'presence':
+        this.set({ peers: applyPresenceMessage(this.state.peers, msg) });
+        break;
       case 'leave':
+        this.set({ peers: removePeer(this.state.peers, msg.site) });
+        break;
       case 'pong':
-        break; // presence arrives in M4
+        break; // liveness is handled for every frame in onmessage
     }
   }
 
@@ -325,7 +508,7 @@ export class CollabClient {
       return;
     }
     this.wrapRemote(mutate);
-    this.set({ remoteRev: this.state.remoteRev + 1 });
+    this.set({ remoteRev: this.state.remoteRev + 1, docRev: this.state.docRev + 1 });
   }
 
   /** Queue incoming document changes (IME composition). Acks keep flowing. */
@@ -341,6 +524,90 @@ export class CollabClient {
     this.heldRemote = [];
     if (held.length === 0) return;
     this.wrapRemote(() => held.forEach((m) => m()));
-    this.set({ remoteRev: this.state.remoteRev + 1 });
+    this.set({ remoteRev: this.state.remoteRev + 1, docRev: this.state.docRev + 1 });
+  }
+
+  // ------------------------------------------------------------------ presence: incoming
+
+  /**
+   * Every OTHER peer's cursor, resolved against the doc as it is right now. `null` = an anchor has not
+   * been delivered yet (hide it). Memoised on (peer table, docRev): any document change invalidates it.
+   */
+  remoteCursors(): ReadonlyMap<string, PeerRange | null> {
+    const { peers, docRev } = this.state;
+    if (this.cursorMemo && this.cursorMemo.peers === peers && this.cursorMemo.docRev === docRev) return this.cursorMemo.value;
+    const others = [...peers.values()].filter((p) => p.site !== this.site);
+    const value = resolvePeers(this.doc, others);
+    this.cursorMemo = { peers, docRev, value };
+    return value;
+  }
+
+  // ------------------------------------------------------------------ presence: outgoing
+
+  /**
+   * Record where the local caret/selection is (as anchors). `urgent` = caused by the user's own edit:
+   * sent on the next frame, right behind the op frame. Otherwise sent on a ~50 ms trailing edge.
+   * Never blocks and never throws; offline it is simply remembered and re-sent after the next join.
+   */
+  setCursor(cursor: CursorState | null, urgent = false): void {
+    if (sameCursor(this.localCursor, cursor)) return;
+    this.localCursor = cursor;
+    this.armPresence(urgent);
+  }
+
+  /** Rename ourselves. The server sanitizes it and echoes the result in the peer table. */
+  setName(name: string): void {
+    if (name === this.name) return;
+    this.name = name;
+    this.nameDirty = true;
+    this.armPresence(true);
+  }
+
+  private canSendPresence(): boolean {
+    return !!this.ws && this.joined && this.ws.readyState === WS_OPEN;
+  }
+
+  private armPresence(urgent: boolean): void {
+    if (!this.canSendPresence()) return; // sent after the next join instead
+    const now = this.timers.now();
+    const delay = urgent ? Math.max(0, PRESENCE_MIN_GAP_MS - (now - this.lastPresenceAt)) : PRESENCE_TRAILING_MS;
+    if (this.presenceDueAt !== null && this.presenceDueAt <= now + delay) return; // an earlier send is already armed
+    this.cancelPresenceTimer();
+    const gen = ++this.presenceGen;
+    this.presenceDueAt = now + delay;
+    const fire = (): void => {
+      if (gen !== this.presenceGen) return; // superseded by an earlier arm
+      this.presenceDueAt = null;
+      this.presenceHandle = null;
+      this.sendPresenceNow();
+    };
+    if (delay === 0) this.timers.nextFrame(fire);
+    else this.presenceHandle = this.timers.setTimeout(fire, delay);
+  }
+
+  private cancelPresenceTimer(): void {
+    if (this.presenceHandle !== null) this.timers.clearTimeout(this.presenceHandle);
+    this.presenceHandle = null;
+    this.presenceDueAt = null;
+    this.presenceGen++; // also neutralises a pending nextFrame callback
+  }
+
+  private sendPresenceNow(): void {
+    if (!this.canSendPresence()) return;
+    // Ops first, presence second: this client's cursor may be anchored on an op still in the outbox.
+    this.flush();
+    const msg: ClientPresenceMessage = { type: 'presence' };
+    if (this.nameDirty) {
+      msg.name = this.name;
+      this.nameDirty = false;
+    }
+    const cursorChanged = this.lastSentCursor === undefined || !sameCursor(this.lastSentCursor, this.localCursor);
+    if (cursorChanged) {
+      msg.cursor = this.localCursor;
+      this.lastSentCursor = this.localCursor;
+    }
+    if (msg.cursor === undefined && msg.name === undefined) return;
+    this.send(msg);
+    this.lastPresenceAt = this.timers.now();
   }
 }

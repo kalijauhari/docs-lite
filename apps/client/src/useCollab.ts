@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { CollabClient, type CollabState, type SocketLike } from './collab.js';
 import { EditorController, type ViewState } from './controller.js';
+import type { PeerRange } from './presence.js';
 
 export interface UseCollabOptions {
   docId: string;
+  /** Requested display name (the server sanitizes it; the sanitized one comes back in `status.peers`). */
   name: string;
-  color: string;
   /** Override for tests. Defaults to same-origin `/ws` (proxied by Vite in dev). */
   url?: string;
   createSocket?: (url: string) => SocketLike;
@@ -16,8 +17,15 @@ export interface Collab {
   client: CollabClient;
   status: CollabState;
   view: ViewState;
+  /** Our own site id (to tell "you" apart in the peer table). */
+  site: string;
+  /** `doc.text()` for THIS render: the text `cursors` were resolved against. */
+  docText: string;
+  /** Other peers' cursors resolved against `docText` (null = anchor not delivered yet, hide it). */
+  cursors: ReadonlyMap<string, PeerRange | null>;
   goOffline(): void;
   goOnline(): void;
+  setName(name: string): void;
 }
 
 /** A fresh site id per page load (see CollabClient's known-limitations note). */
@@ -45,12 +53,11 @@ export function useCollab(opts: UseCollabOptions): Collab {
       docId: opts.docId,
       site: siteRef.current!,
       name: opts.name,
-      color: opts.color,
       createSocket: opts.createSocket ?? ((u) => new WebSocket(u) as unknown as SocketLike),
       autoConnect: false,
     });
     return { client, controller: new EditorController(client) };
-    // A new document id means a brand-new replica; name/color are fixed per session (M4 adds updates).
+    // A new document id means a brand-new replica. A later name change goes through setName(), not here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opts.docId]);
 
@@ -77,5 +84,21 @@ export function useCollab(opts: UseCollabOptions): Collab {
     () => controller.getState(),
   );
 
-  return { controller, client, status, view, goOffline: () => client.goOffline(), goOnline: () => client.goOnline() };
+  // `status.docRev` changes on EVERY document change (local or remote), so both of these are recomputed
+  // whenever ops arrive, not only when a presence message does.
+  const docText = useMemo(() => client.doc.text(), [client, status.docRev]);
+  const cursors = client.remoteCursors();
+
+  return {
+    controller,
+    client,
+    status,
+    view,
+    site: client.site,
+    docText,
+    cursors,
+    goOffline: () => client.goOffline(),
+    goOnline: () => client.goOnline(),
+    setName: (n) => client.setName(n),
+  };
 }

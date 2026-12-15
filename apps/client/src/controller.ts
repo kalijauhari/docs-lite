@@ -32,6 +32,7 @@ import {
   type Selection,
 } from './binding.js';
 import type { CollabClient } from './collab.js';
+import { selectionToCursor } from './presence.js';
 
 export interface ViewState {
   /** The value the DOM textarea must hold. */
@@ -84,6 +85,21 @@ export class EditorController {
     return this.composing;
   }
 
+  /**
+   * Call when the user moves the caret / changes the selection WITHOUT editing (arrow keys, clicks,
+   * drag-select, focus). Publishes the selection to peers as element anchors. Throttled by the client.
+   *
+   * Ignored while composing (the DOM holds interim IME text the doc does not have) and whenever the DOM
+   * value is not the doc text (a transient state inside an event), because offsets are only meaningful
+   * against the text they were read from. The next event carries the position instead.
+   */
+  selectionChanged(selection: Selection): void {
+    if (this.composing) return;
+    const doc = this.collab.doc;
+    if (this.state.text !== doc.text()) return;
+    this.collab.setCursor(selectionToCursor(doc, clampToText(selection, this.state.text)), false);
+  }
+
   // ------------------------------------------------------------------ DOM events -> controller
 
   /**
@@ -126,13 +142,18 @@ export class EditorController {
     const { ops } = editToOps(doc, before, value, { ...hint, selectionAfter: selection }); // optimistic: already applied to the doc
     const text = doc.text();
     // Make the view consistent BEFORE anyone is notified of the new ops, so a listener never observes DOM != doc.
+    let caret = selection;
     if (text !== value) {
       // The doc normalized something (CRLF, lone surrogate). Fix the DOM and keep the caret where it was.
-      this.publish(this.mapSelectionToDoc(value, selection, text));
+      caret = this.mapSelectionToDoc(value, selection, text);
+      this.publish(caret);
     } else {
       this.state = { ...this.state, text };
     }
     this.collab.localOps(ops); // queue for the network (never blocks)
+    // The caret after the user's OWN edit: sent behind the op frame (urgent), anchored on the element the
+    // edit just created or on its surviving neighbour. Anchors, never indexes.
+    this.collab.setCursor(selectionToCursor(doc, clampToText(caret, text)), true);
   }
 
   /** Map a selection expressed against raw DOM `value` onto the normalized doc `text`. */

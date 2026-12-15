@@ -12,7 +12,7 @@ import { SimTextarea } from './sim.js';
 function editor(site = 'A') {
   const timers = new ManualTimers();
   const f = socketFactory();
-  const client = new CollabClient({ url: 'ws://t', docId: 'd', site, name: site, color: '#000', createSocket: f.create, timers, autoConnect: false });
+  const client = new CollabClient({ url: 'ws://t', docId: 'd', site, name: site, createSocket: f.create, timers, autoConnect: false });
   const ctrl = new EditorController(client);
   const ta = new SimTextarea(ctrl);
   /** Deliver a remote author's ops through the client, exactly as the socket would. */

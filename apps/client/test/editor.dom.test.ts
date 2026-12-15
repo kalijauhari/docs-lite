@@ -39,7 +39,7 @@ function mount(node: ReturnType<typeof createElement>): void {
 function harness() {
   const timers = new ManualTimers();
   const f = socketFactory();
-  const client = new CollabClient({ url: 'ws://t', docId: 'd', site: 'A', name: 'A', color: '#000', createSocket: f.create, timers, autoConnect: false });
+  const client = new CollabClient({ url: 'ws://t', docId: 'd', site: 'A', name: 'A', createSocket: f.create, timers, autoConnect: false });
   const controller = new EditorController(client);
   const Wrapper = (): ReturnType<typeof createElement> => {
     const view = (useSyncView(controller));
@@ -156,7 +156,7 @@ describe('<Editor> in jsdom', () => {
 
 describe('useCollab', () => {
   function Probe({ onValue, socketFactory: sf }: { onValue: (c: Collab) => void; socketFactory: ReturnType<typeof socketFactory> }): ReturnType<typeof createElement> {
-    const collab = useCollab({ docId: 'probe', name: 'P', color: '#000', url: 'ws://t/ws', createSocket: sf.create });
+    const collab = useCollab({ docId: 'probe', name: 'P', url: 'ws://t/ws', createSocket: sf.create });
     onValue(collab);
     return createElement(Editor, { controller: collab.controller, view: collab.view });
   }

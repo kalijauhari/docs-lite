@@ -7,5 +7,33 @@ body { margin: 0; background: #f7f8fa; }
 .pill { padding: 2px 8px; border-radius: 10px; font-size: 12px; background: #e5e7eb; }
 .pill.online { background: #d1fadf; }
 .pill.connecting { background: #fef0c7; }
-.pill.offline { background: #fee4e2; }
-.editor { flex: 1; margin: 16px auto; width: min(820px, calc(100% - 32px)); padding: 16px; box-sizing: border-box; font: 15px/1.6 ui-monospace, Consolas, monospace; border: 1px solid #e5e7eb; border-radius: 4px; resize: none; background: #fff; }
+.pill.offline, .pill.superseded { background: #fee4e2; }
+
+.workspace { flex: 1; display: flex; gap: 16px; align-items: stretch; min-height: 0; padding: 16px; box-sizing: border-box; justify-content: center; }
+.editor-wrap { position: relative; flex: 0 1 820px; min-width: 0; display: flex; }
+.editor { flex: 1; width: 100%; padding: 16px; box-sizing: border-box; font: 15px/1.6 ui-monospace, Consolas, monospace; border: 1px solid #e5e7eb; border-radius: 4px; resize: both; background: #fff; }
+
+.online { flex: 0 0 200px; font-size: 14px; }
+.online h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: #57606a; text-transform: uppercase; letter-spacing: .04em; }
+.online ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.online li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.swatch { flex: none; width: 12px; height: 12px; border-radius: 50%; }
+.peer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name-input { min-width: 0; width: 100%; font: inherit; padding: 2px 4px; border: 1px solid transparent; border-radius: 3px; background: transparent; }
+.name-input:hover, .name-input:focus { border-color: #d0d7de; background: #fff; }
+
+/* ---- remote cursors: everything here ignores the pointer, so typing/clicking/selecting is untouched ---- */
+.remote-overlay { position: absolute; overflow: hidden; pointer-events: none; z-index: 2; }
+.remote-overlay * { pointer-events: none; }
+.remote-mirror { position: absolute; left: 0; top: 0; visibility: hidden; overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word; box-sizing: border-box; border-style: solid; border-color: transparent; }
+.remote-selection { position: absolute; opacity: .28; border-radius: 2px; }
+.remote-caret { position: absolute; width: 2px; margin-left: -1px; border-radius: 1px; }
+.remote-label {
+  position: absolute; height: 18px; line-height: 18px; padding: 0 5px; box-sizing: border-box;
+  font: 600 11px/18px -apple-system, "Segoe UI", system-ui, sans-serif; color: #fff;
+  border-radius: 3px 3px 3px 0; white-space: nowrap; max-width: 160px; overflow: hidden; text-overflow: ellipsis;
+  /* visible for ~1.5s after the peer moves (the element is re-keyed on movement), so it never sits on the text */
+  animation: label-fade 2.6s ease-out forwards;
+}
+.remote-label.below { border-radius: 0 3px 3px 3px; }
+@keyframes label-fade { 0%, 55% { opacity: 1; } 100% { opacity: 0; } }
