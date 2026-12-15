@@ -183,4 +183,37 @@ describe('crash recovery (child process, SIGKILL)', () => {
     },
     WATCHDOG_MS * 2,
   );
+
+  it(
+    'SIGKILL the instant the FIRST ack is seen: the acked op is already in the file (batches of 1, 40 and 3000)',
+    async () => {
+      // The kill follows the first ack with nothing in between (the wait resolves in the same event-loop turn
+      // that parsed the ack frame). If the server ever acked before the row was committed, or committed it
+      // later (e.g. on a timer), this is the window in which the row would be lost.
+      for (const size of [1, 40, 3000]) {
+        const path = join(dir, `first-ack-${size}.db`);
+        const server = await startServer(path);
+        const c = new TestClient(server.port, `K${size}`, DOC);
+        clients.push(c);
+        await c.join();
+
+        c.type(0, 'x'.repeat(size));
+        await c.waitFor(() => c.acked >= 1);
+        const ackedAtFirstAck = c.acked;
+        await server.kill();
+        expect(server.child.signalCode).toBe('SIGKILL');
+        await c.waitClosed();
+
+        const db = new Database(path, { fileMustExist: true });
+        try {
+          expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
+          const stored = db.prepare('SELECT MAX(seq) FROM ops WHERE doc_id = ? AND site = ?').pluck().get(DOC, c.site) as number | null;
+          expect(stored ?? 0, `batch of ${size}: acked ${ackedAtFirstAck} but the file holds ${stored}`).toBeGreaterThanOrEqual(ackedAtFirstAck);
+        } finally {
+          db.close();
+        }
+      }
+    },
+    WATCHDOG_MS * 2,
+  );
 });
