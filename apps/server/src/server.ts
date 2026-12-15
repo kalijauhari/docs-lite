@@ -19,6 +19,20 @@
  * ## Presence (see the protocol header for the wire rules)
  * Presence lives ONLY in `Room.clients` (RAM). Nothing in this file passes presence to the
  * Store, the Doc, the state vector or a snapshot.
+ *
+ * ## Room lifecycle
+ * A room is loaded from the Store on first join: latest snapshot, then the later ops replayed through
+ * `Doc.apply`. The result is CHECKED (nothing left buffered, state vector equal to the store's); a room
+ * that fails the check, or whose rows fail validation, is refused with `room_unavailable` for the joining
+ * socket only. Other rooms and the process are unaffected. When the last client leaves, the room's Doc
+ * is dropped after `idleRoomMs` (so a quick reload does not re-read the database) and rebuilt from the
+ * Store on the next join.
+ *
+ * ## Snapshots
+ * After `snapshotEveryOps` new ops a room snapshots and compacts. Building a snapshot is synchronous
+ * and O(document size), so it blocks the event loop for that long (see docs/notes.md for measurements).
+ * It runs AFTER the ack: the ack must not wait for it, and its failure must not undo an ack that was
+ * already truthfully sent.
  */
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -44,7 +58,15 @@ import {
 } from '@docs-lite/protocol';
 import { pickColor } from './palette.js';
 import { realScheduler, type Cancel, type Scheduler } from './scheduler.js';
-import { InMemoryStore, type Store } from './store.js';
+import { InMemoryStore, StoreError, type Store } from './store.js';
+
+/**
+ * Default `snapshotEveryOps`. Snapshot cost is O(document size), not O(ops), so this trades replay
+ * length on load (and log size) against how often the event loop stalls. See docs/notes.md.
+ */
+export const DEFAULT_SNAPSHOT_EVERY_OPS = 1000;
+/** Default time an empty room stays loaded. */
+export const DEFAULT_IDLE_ROOM_MS = 30_000;
 
 /** The LIMITS that govern presence/heartbeat, overridable per relay so tests are fast. */
 export interface RelayLimits {
@@ -63,6 +85,8 @@ export interface RelayOptions {
   host?: string;
   /** Write a snapshot (and compact the log) after this many new ops per room. 0 = never. */
   snapshotEveryOps?: number;
+  /** Drop a room's in-memory Doc this long after its last client leaves. 0 = immediately. */
+  idleRoomMs?: number;
   log?: (msg: string) => void;
   /** Override presence/heartbeat limits (tests). Defaults come from `LIMITS`. */
   limits?: Partial<RelayLimits>;
@@ -102,10 +126,13 @@ interface Room {
   doc: Doc;
   /** The live peer map, keyed by site: at most one connection per site. */
   clients: Map<string, ClientConn>;
+  /** Ops stored since the last snapshot (seeded with the replayed tail on load). */
   opsSinceSnapshot: number;
   /** Peers changed since the last tick -> whether the sender must also receive its own record. */
   dirty: Map<ClientConn, boolean>;
   cancelFlush: Cancel | null;
+  /** Pending idle unload, set while the room has no clients. */
+  cancelUnload: Cancel | null;
 }
 
 const WS_CLOSE_UNSUPPORTED = 1003;
@@ -122,7 +149,8 @@ function sameCursor(a: CursorState | null, b: CursorState | null): boolean {
 
 export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   const store: Store = opts.store ?? new InMemoryStore();
-  const snapshotEvery = opts.snapshotEveryOps ?? 0;
+  const snapshotEvery = opts.snapshotEveryOps ?? DEFAULT_SNAPSHOT_EVERY_OPS;
+  const idleRoomMs = opts.idleRoomMs ?? DEFAULT_IDLE_ROOM_MS;
   const log = opts.log ?? (() => {});
   const clock = opts.scheduler ?? realScheduler;
   const lim: RelayLimits = {
@@ -137,6 +165,8 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   const rooms = new Map<string, Room>();
   /** Every open socket, joined or not (an unjoined half-open socket must be reaped too). */
   const conns = new Set<ClientConn>();
+  /** Set by `close()`: rooms that empty during shutdown are dropped at once instead of scheduling an unload timer. */
+  let closing = false;
 
   const app = express();
   app.disable('x-powered-by');
@@ -149,15 +179,42 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   }
 
-  function loadRoom(docId: string): Room {
-    let room = rooms.get(docId);
-    if (room) return room;
+  /**
+   * Rebuild a document from durable state and CHECK the result. Throws on anything suspicious; the caller
+   * turns that into `room_unavailable` for one socket.
+   *  - latest snapshot (validated by the store), then the log tail through `Doc.apply`;
+   *  - `pendingCount() === 0`: a buffered op after replay means the log references an element that was
+   *    never stored (a lost or damaged row);
+   *  - replayed state vector === the store's: catches ops that were skipped or never applied.
+   */
+  function rebuildRoomDoc(docId: string): { doc: Doc; replayed: number } {
     const snap = store.loadSnapshot(docId);
     const doc = snap ? Doc.fromSnapshot('server', snap) : new Doc('server');
     const tail = store.opsSince(docId, doc.stateVector());
-    if (!tail) throw new Error(`store cannot supply log tail for ${docId}`);
+    if (!tail) throw new StoreError('log tail is missing: compacted past its own snapshot', 'corrupt');
     doc.applyAll(tail);
-    room = { docId, doc, clients: new Map(), opsSinceSnapshot: 0, dirty: new Map(), cancelFlush: null };
+    if (doc.pendingCount() !== 0) {
+      throw new StoreError(`${doc.pendingCount()} op(s) still buffered after replay: the log references missing elements`, 'corrupt');
+    }
+    const want = store.stateVector(docId);
+    const have = doc.stateVector();
+    for (const site of new Set([...Object.keys(want), ...Object.keys(have)])) {
+      if ((want[site] ?? 0) !== (have[site] ?? 0)) {
+        throw new StoreError(`replayed state vector disagrees with the store for site ${site}: ${have[site] ?? 0} vs ${want[site] ?? 0}`, 'corrupt');
+      }
+    }
+    return { doc, replayed: tail.length };
+  }
+
+  function loadRoom(docId: string): Room {
+    const existing = rooms.get(docId);
+    if (existing) {
+      existing.cancelUnload?.();
+      existing.cancelUnload = null;
+      return existing;
+    }
+    const { doc, replayed } = rebuildRoomDoc(docId);
+    const room: Room = { docId, doc, clients: new Map(), opsSinceSnapshot: replayed, dirty: new Map(), cancelFlush: null, cancelUnload: null };
     rooms.set(docId, room);
     return room;
   }
@@ -193,12 +250,19 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     }
   }
 
-  function discardRoomIfEmpty(room: Room): void {
+  /** When the last client leaves, schedule the room's unload (immediately if `idleRoomMs` is 0). */
+  function retireRoomIfEmpty(room: Room): void {
     if (room.clients.size > 0) return;
     room.cancelFlush?.();
     room.cancelFlush = null;
     room.dirty.clear();
-    rooms.delete(room.docId);
+    room.cancelUnload?.();
+    const unload = (): void => {
+      room.cancelUnload = null;
+      if (room.clients.size === 0 && rooms.get(room.docId) === room) rooms.delete(room.docId);
+    };
+    if (idleRoomMs <= 0 || closing) unload();
+    else room.cancelUnload = clock.after(unload, idleRoomMs);
   }
 
   function reject(conn: ClientConn, code: ErrorCode, message: string, closeCode: number): void {
@@ -208,7 +272,14 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
 
   function handleJoin(conn: ClientConn, msg: JoinMessage): void {
     if (conn.room) throw new ProtocolError('already joined');
-    const room = loadRoom(msg.docId);
+    let room: Room;
+    try {
+      room = loadRoom(msg.docId);
+    } catch (err) {
+      // One bad document must not take the process (or any other room) down.
+      log(`ERROR room "${msg.docId}" failed to load, refusing its clients: ${err instanceof Error ? err.message : String(err)}`);
+      return reject(conn, 'room_unavailable', 'this document is temporarily unavailable', CLOSE.tryAgainLater);
+    }
 
     // A site has at most one live connection per room: a reconnect supersedes a stale socket.
     // The newcomer takes over the old peer's color and cursor, so observers see an in-place
@@ -308,18 +379,34 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
       }
     }
 
+    // 1. persist. The WHOLE batch goes to the store, duplicates included: it skips identical ones and
+    // rejects a duplicate whose content differs (same site+seq, different op: a client that lost its
+    // state and reused its site id). Without this the store's conflict check could never fire.
+    try {
+      store.appendOps(room.docId, ops);
+    } catch (err) {
+      if (err instanceof StoreError && err.code === 'conflict') throw new ProtocolError(err.message);
+      throw err; // anything else (disk full, I/O): internal error, socket closed, NO ack was sent
+    }
     if (fresh.length > 0) {
-      store.appendOps(room.docId, fresh); // 1. persist
       room.doc.applyAll(fresh); // snapshot source only
       const relayed: ServerMessage = { type: 'op', from: conn.site, ops: fresh };
       for (const c of room.clients.values()) if (c !== conn) send(c.ws, relayed); // 2. broadcast
       room.opsSinceSnapshot += fresh.length;
-      if (snapshotEvery > 0 && room.opsSinceSnapshot >= snapshotEvery) {
-        store.saveSnapshot(room.docId, room.doc.toSnapshot());
-        room.opsSinceSnapshot = 0;
-      }
     }
     send(conn.ws, { type: 'ack', site: conn.site, seq: next - 1 }); // 3. ack (durably stored up to here)
+    maybeSnapshot(room);
+  }
+
+  /** Compact after the ack. Failure is logged and non-fatal: the ops are already durable and acked. */
+  function maybeSnapshot(room: Room): void {
+    if (snapshotEvery <= 0 || room.opsSinceSnapshot < snapshotEvery) return;
+    room.opsSinceSnapshot = 0; // retry after another `snapshotEvery` ops, not on every batch
+    try {
+      store.saveSnapshot(room.docId, room.doc.toSnapshot());
+    } catch (err) {
+      log(`ERROR snapshot of "${room.docId}" failed (the log keeps growing until one succeeds): ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   function handleMessage(conn: ClientConn, msg: ClientMessage): void {
@@ -347,7 +434,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     if (room.clients.get(conn.site) === conn) room.clients.delete(conn.site);
     room.dirty.delete(conn); // a departed peer must not be resurrected by a pending upsert
     for (const c of room.clients.values()) send(c.ws, { type: 'leave', site: conn.site });
-    discardRoomIfEmpty(room);
+    retireRoomIfEmpty(room);
   }
 
   // Half-open sockets (laptop lid closed, NAT dropped) never emit `close`; this is the only
@@ -407,8 +494,12 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
         roomCount: () => rooms.size,
         close: () =>
           new Promise<void>((done) => {
+            closing = true;
             cancelHeartbeat();
-            for (const room of rooms.values()) room.cancelFlush?.();
+            for (const room of rooms.values()) {
+              room.cancelFlush?.();
+              room.cancelUnload?.();
+            }
             for (const c of wss.clients) c.terminate();
             wss.close(() => {
               http.close(() => {
