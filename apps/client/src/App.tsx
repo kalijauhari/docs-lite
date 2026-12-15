@@ -30,13 +30,16 @@ function DocPage({ docId }: { docId: string }): JSX.Element {
         <span className={`pill ${status.status}`} data-testid="status">
           {status.status}
         </span>
-        <span className="muted" data-testid="unacked">
+        <span className={status.unacked > 0 ? 'unsynced' : 'muted'} data-testid="unacked">
           {status.unacked} unsynced
         </span>
-        <button type="button" onClick={() => (offline ? collab.goOnline() : collab.goOffline())}>
+        <button type="button" data-testid="toggle-offline" onClick={() => (offline ? collab.goOnline() : collab.goOffline())}>
           {offline ? 'Go online' : 'Go offline'}
         </button>
         {status.status === 'connecting' && <span className="muted">reconnecting (attempt {status.attempt})</span>}
+        {status.status === 'offline' && status.unacked > 0 && (
+          <span className="muted">your edits are kept here and will sync when you go online</span>
+        )}
         {status.lastError && (
           <span className="error" role="alert">
             {status.lastError}

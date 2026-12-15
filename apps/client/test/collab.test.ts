@@ -21,9 +21,9 @@ function setup(over: Partial<ConstructorParameters<typeof CollabClient>[0]> = {}
   const connect = (serverHas = 0) => {
     const s = f.last();
     s.accept();
-    expect(s.sent[0]).toMatchObject({ type: 'join', v: PROTOCOL_VERSION, docId: 'room', site: 'A' });
+    expect(s.sent[0]).toMatchObject({ type: 'join', v: PROTOCOL_VERSION, docId: 'room', site: client.site });
     s.deliver({ type: 'sync', ops: [], stateVector: {} });
-    s.deliver({ type: 'ack', site: 'A', seq: serverHas });
+    s.deliver({ type: 'ack', site: client.site, seq: serverHas });
     return s;
   };
   const type = (text: string, at = client.doc.length) => client.localOps(client.doc.insertText(at, text));
@@ -78,12 +78,30 @@ describe('local edits are optimistic and batched', () => {
     expect(client.doc.text()).toBe('hello');
   });
 
-  it('chunks to the protocol limit', () => {
+  it('chunks within BOTH protocol limits (op count and bytes), in order, with nothing lost or repeated', () => {
     const { timers, connect, type } = setup();
     const s = connect();
-    type('x'.repeat(LIMITS.maxOpsPerMessage + 10));
+    const n = LIMITS.maxOpsPerMessage * 2 + 10;
+    type('x'.repeat(n));
     timers.frame();
-    expect(s.opMessages().map((m) => m.ops.length)).toEqual([LIMITS.maxOpsPerMessage, 10]);
+    const frames = s.opMessages();
+    for (const m of frames) {
+      expect(m.ops.length).toBeLessThanOrEqual(LIMITS.maxOpsPerMessage);
+      expect(new TextEncoder().encode(JSON.stringify(m)).length).toBeLessThan(LIMITS.maxMessageBytes);
+    }
+    expect(s.sentSeqs()).toEqual(Array.from({ length: n }, (_, i) => i + 1));
+  });
+
+  it('a frame is split by BYTES even when the op count is far below the limit (long site ids)', () => {
+    const site = 'S'.repeat(LIMITS.maxSiteIdLength); // ~4 copies of the site id per op
+    const { timers, connect, type } = setup({ site });
+    const s = connect();
+    type('x'.repeat(LIMITS.maxOpsPerMessage));
+    timers.frame();
+    const frames = s.opMessages();
+    expect(frames.length).toBeGreaterThan(1); // 5000 such ops are ~2 MB: one frame would be dropped by the server
+    for (const m of frames) expect(new TextEncoder().encode(JSON.stringify(m)).length).toBeLessThan(LIMITS.maxMessageBytes);
+    expect(s.sentSeqs()).toHaveLength(LIMITS.maxOpsPerMessage);
   });
 
   it('does not send the same op twice on one connection', () => {
@@ -296,6 +314,151 @@ describe('manual offline / online (demo toggle)', () => {
     expect(client.getState().status).toBe('offline');
   });
 });
+describe('M6 offline semantics', () => {
+  it('goOffline flips the status IMMEDIATELY, even though the socket has not reported close yet', () => {
+    const { client, f, connect } = setup();
+    const s = connect();
+    s.close = () => undefined; // a socket whose close handshake never completes (dead network)
+    client.goOffline();
+    expect(client.getState().status).toBe('offline');
+    expect(s.readyState).toBe(1); // the socket itself is still "open" as far as the browser knows
+    expect(f.sockets).toHaveLength(1);
+  });
+
+  it('frames and the late close of a detached socket cannot change anything', () => {
+    const { client, timers, f, connect, type } = setup();
+    const s = connect();
+    client.goOffline();
+    type('x');
+    s.deliver({ type: 'ack', site: 'A', seq: 1 }); // a late ack on the dead socket
+    s.deliver({ type: 'presence', full: true, peers: [{ site: 'Z', name: 'Z', color: '#000', cursor: null }] });
+    s.drop(1006);
+    expect(client.getState()).toMatchObject({ status: 'offline', unacked: 1 });
+    expect(client.getState().peers.size).toBe(0);
+    expect(timers.pendingTimeouts).toBe(0); // and the late close did not schedule a reconnect
+    expect(f.sockets).toHaveLength(1);
+  });
+
+  it('a NETWORK failure keeps retrying; the manual toggle does not (that is the difference)', () => {
+    const net = setup();
+    net.connect();
+    net.f.last().drop(1006);
+    expect(net.client.getState().status).toBe('connecting');
+    expect(net.timers.pendingTimeouts).toBe(1);
+
+    const manual = setup();
+    manual.connect();
+    manual.client.goOffline();
+    expect(manual.client.getState().status).toBe('offline');
+    expect(manual.timers.pendingTimeouts).toBe(0);
+  });
+
+  it('goOnline connects at once and cancels the pending backoff timer (no waiting out the delay)', () => {
+    const { client, timers, f } = setup({ random: () => 0.999999, backoffBaseMs: 10_000 });
+    f.last().drop(1006); // a long backoff is now pending
+    expect(timers.pendingTimeouts).toBe(1);
+    client.goOffline();
+    client.goOnline();
+    expect(f.sockets).toHaveLength(2); // connected immediately
+    expect(timers.pendingTimeouts).toBe(0);
+  });
+
+  it('goOnline while a backoff timer is pending (no manual toggle involved) also skips the wait, once', () => {
+    const { client, timers, f } = setup({ random: () => 0.999999, backoffBaseMs: 10_000 });
+    f.last().drop(1006);
+    client.goOnline();
+    expect(f.sockets).toHaveLength(2);
+    expect(timers.pendingTimeouts).toBe(0); // the stale timer must not open a third socket later
+    expect(client.getState().attempt).toBe(0);
+  });
+
+  it('the backoff counter resets on a successful join and ONLY then', () => {
+    const { client, timers, f } = setup({ random: () => 0.5, backoffBaseMs: 100 });
+    for (let i = 0; i < 3; i++) {
+      f.last().drop(1006);
+      timers.fireTimeout();
+    }
+    expect(client.getState().attempt).toBe(3);
+    f.last().accept(); // TCP/WebSocket open is NOT a successful join
+    expect(client.getState().attempt).toBe(3);
+    f.last().deliver({ type: 'ack', site: 'A', seq: 0 });
+    expect(client.getState().attempt).toBe(0);
+  });
+
+  it('a join that never completes does not reset the counter (open, then dropped before the first ack)', () => {
+    const { client, timers, f } = setup({ random: () => 0.5, backoffBaseMs: 100 });
+    for (let i = 0; i < 4; i++) {
+      f.last().accept();
+      f.last().drop(1006);
+      if (i < 3) timers.fireTimeout();
+    }
+    expect(client.getState().attempt).toBe(4);
+  });
+
+  describe('networkChanged (browser online/offline events)', () => {
+    it('online: reconnects immediately instead of waiting out the backoff', () => {
+      const { client, timers, f } = setup({ random: () => 0.999999, backoffBaseMs: 10_000 });
+      f.last().drop(1006);
+      client.networkChanged(true);
+      expect(f.sockets).toHaveLength(2);
+      expect(timers.pendingTimeouts).toBe(0);
+    });
+
+    it('online: does nothing while a socket exists', () => {
+      const { client, f, connect } = setup();
+      connect();
+      client.networkChanged(true);
+      expect(f.sockets).toHaveLength(1);
+    });
+
+    it('offline: abandons the live socket at once and lets backoff take over', () => {
+      const { client, timers, connect } = setup();
+      const s = connect();
+      client.networkChanged(false);
+      expect(client.getState().status).toBe('connecting');
+      expect(s.closedByClient?.reason).toBe('network offline');
+      expect(timers.pendingTimeouts).toBe(1);
+    });
+
+    it('NEVER overrides the manual toggle: neither event reconnects a client the user took offline', () => {
+      const { client, timers, f, connect, type } = setup();
+      connect();
+      client.goOffline();
+      type('unsynced');
+      client.networkChanged(true);
+      client.networkChanged(false);
+      client.networkChanged(true);
+      timers.advance(60_000);
+      timers.frame();
+      expect(f.sockets).toHaveLength(1);
+      expect(client.getState()).toMatchObject({ status: 'offline', unacked: 8 });
+    });
+
+    it('goOnline after the toggle is the only way back, and the events work again afterwards', () => {
+      const { client, f, connect } = setup();
+      connect();
+      client.goOffline();
+      client.networkChanged(true);
+      expect(f.sockets).toHaveLength(1);
+      client.goOnline();
+      expect(f.sockets).toHaveLength(2);
+      f.last().drop(1006);
+      client.networkChanged(true); // wantOnline again: the hint is honoured
+      expect(f.sockets).toHaveLength(3);
+    });
+
+    it('a superseded client is not revived by the browser coming back online', () => {
+      const { client, f, connect } = setup();
+      const s = connect();
+      s.drop(1008, 'superseded by a newer connection');
+      expect(client.getState().status).toBe('superseded');
+      client.networkChanged(true);
+      expect(f.sockets).toHaveLength(1);
+    });
+  });
+});
+
+
 
 describe('incoming messages', () => {
   it('merges a snapshot sync and keeps unacked local edits (idempotent join)', () => {

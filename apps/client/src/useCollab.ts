@@ -69,8 +69,24 @@ export function useCollab(opts: UseCollabOptions): Collab {
     queueMicrotask(() => {
       if (!cancelled) client.goOnline();
     });
+    // The browser's connectivity events are hints. `networkChanged` ignores them while the user has the
+    // manual offline toggle on, so they can never override it.
+    const onNet = (): void => client.networkChanged(navigator.onLine);
+    window.addEventListener('online', onNet);
+    window.addEventListener('offline', onNet);
+    // A reload creates a NEW site id, so edits that were never acked are lost (documented limitation; the
+    // outbox is deliberately not persisted). Warn instead of losing them silently.
+    const onUnload = (e: BeforeUnloadEvent): void => {
+      if (client.pendingOps().length === 0) return;
+      e.preventDefault();
+      e.returnValue = ''; // legacy browsers need this to show the prompt
+    };
+    window.addEventListener('beforeunload', onUnload);
     return () => {
       cancelled = true;
+      window.removeEventListener('online', onNet);
+      window.removeEventListener('offline', onNet);
+      window.removeEventListener('beforeunload', onUnload);
       client.goOffline();
     };
   }, [client]);

@@ -21,10 +21,23 @@
  *
  * ## Reconnect
  * Exponential backoff with FULL jitter (`random() * min(max, base * 2^attempt)`), reset to zero when
- * a join succeeds (first ack). Going offline manually (`goOffline`) stops reconnecting.
+ * a join succeeds (first ack).
+ *
+ * Two different things can end a connection, and they must not be confused:
+ *  - a NETWORK failure (drop, heartbeat timeout, browser `offline` event): `wantOnline` stays true, status is
+ *    `connecting`, and backoff keeps retrying;
+ *  - the user's OFFLINE toggle (`goOffline`): `wantOnline` becomes false. The socket is detached at once (status
+ *    is `offline` immediately, not when the browser finally reports `close`), no retry is scheduled, and NOTHING
+ *    but `goOnline()` brings it back, including the browser's `online` event (`networkChanged`).
+ * `goOnline()` connects immediately and cancels any pending backoff timer.
+ *
  * A close with 1008 + SUPERSEDED_REASON means another connection took over this site id: we must NOT
  * reconnect (the two would evict each other forever). Status becomes `superseded` and we stay offline
  * until the user explicitly calls `goOnline()`.
+ *
+ * ## Frames
+ * `flush` chunks the outbox by op count AND by encoded size: a frame over LIMITS.maxMessageBytes is dropped by
+ * the server's transport (close 1009), which would make a long offline session unable to ever sync.
  *
  * ## Holding remote changes (IME composition)
  * While `pauseRemote()` is in effect, incoming `op`/`sync` payloads are queued and applied, in
@@ -105,6 +118,27 @@ export const PRESENCE_TRAILING_MS = 50;
 export const PRESENCE_MIN_GAP_MS = 40;
 /** Close code the client uses when it abandons a silent connection. */
 export const CLIENT_CLOSE_NO_PONG = 4001;
+/**
+ * Target size of one `op` frame, well under LIMITS.maxMessageBytes so the JSON wrapper and a few oversize
+ * ops cannot push a frame over the server's limit.
+ */
+export const FRAME_BYTE_BUDGET = LIMITS.maxMessageBytes / 2;
+
+function utf8Length(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      n += 4; // a surrogate pair is 4 bytes in total
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+
+
 
 export type ConnStatus = 'connecting' | 'online' | 'offline' | 'superseded';
 
@@ -271,16 +305,27 @@ export class CollabClient {
     });
   }
 
-  /** Send every outbox op above `sentUpTo`, chunked to the protocol limit. */
+  /** Send every outbox op above `sentUpTo`, in frames within BOTH protocol limits (op count and bytes). */
   flush(): void {
     const ws = this.ws;
     if (!ws || !this.joined || ws.readyState !== WS_OPEN) return;
     const pending = this.outbox.filter((op) => op.seq > this.sentUpTo);
-    for (let i = 0; i < pending.length; i += LIMITS.maxOpsPerMessage) {
-      const chunk = pending.slice(i, i + LIMITS.maxOpsPerMessage);
+    let chunk: Op[] = [];
+    let bytes = 0;
+    const emit = (): void => {
+      if (chunk.length === 0) return;
       this.send({ type: 'op', ops: chunk });
       this.sentUpTo = chunk[chunk.length - 1]!.seq;
+      chunk = [];
+      bytes = 0;
+    };
+    for (const op of pending) {
+      const size = utf8Length(JSON.stringify(op)) + 1; // +1: the comma between array elements
+      if (chunk.length >= LIMITS.maxOpsPerMessage || (chunk.length > 0 && bytes + size > FRAME_BYTE_BUDGET)) emit();
+      chunk.push(op);
+      bytes += size;
     }
+    emit();
   }
 
   private send(msg: ClientMessage): void {
@@ -374,20 +419,61 @@ export class CollabClient {
     }
   }
 
-  /** Leave the network (demo "offline" toggle). Local edits keep working and queue in the outbox. */
+  /**
+   * Leave the network (demo "offline" toggle). Local edits keep working and queue in the outbox.
+   * The socket is DETACHED first, so status flips to `offline` right now and anything the dying socket
+   * still delivers (its late frames, its `close`) is ignored by the stale-socket guards.
+   */
   goOffline(): void {
     this.wantOnline = false;
     this.clearRetry();
     const ws = this.ws;
-    if (ws) ws.close(1000, 'going offline');
-    else this.set({ status: 'offline', peers: EMPTY_PEERS });
+    this.ws = null;
+    this.joined = false;
+    this.stopHeartbeat();
+    this.cancelPresenceTimer();
+    this.set({ status: 'offline', peers: EMPTY_PEERS });
+    if (ws) {
+      try {
+        ws.close(1000, 'going offline');
+      } catch {
+        /* already dead */
+      }
+    }
   }
 
+  /** Reconnect NOW (no backoff wait) and resume automatic reconnecting. */
   goOnline(): void {
     if (this.destroyed) return;
     this.wantOnline = true;
+    this.clearRetry();
     this.set({ attempt: 0, ...(this.state.status === 'superseded' ? { lastError: null } : {}) });
     if (!this.ws) this.open();
+  }
+
+  /**
+   * The browser's `online` / `offline` events. They are HINTS about the network and never override the user:
+   *  - `online`: if we want to be online and have no socket, try now instead of waiting out the backoff;
+   *  - `offline`: abandon the current socket now (it may take minutes to notice it is dead) and let the
+   *    normal backoff take over.
+   * With the manual offline toggle on (`wantOnline` false) both are no-ops.
+   */
+  networkChanged(online: boolean): void {
+    if (!this.wantOnline || this.destroyed) return;
+    if (online) {
+      if (this.ws) return;
+      this.clearRetry();
+      this.open();
+      return;
+    }
+    const ws = this.ws;
+    if (!ws) return;
+    this.onSocketClosed(ws, { code: 1006, reason: 'network offline' });
+    try {
+      ws.close(1000, 'network offline');
+    } catch {
+      /* already dead */
+    }
   }
 
   destroy(): void {

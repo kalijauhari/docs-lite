@@ -191,6 +191,77 @@ describe('useCollab', () => {
     typeInto(textarea(), 'ab');
     expect(latest!.status.unacked).toBe(2);
   });
+
+  async function mountProbe() {
+    const sf = socketFactory();
+    let latest: Collab | null = null;
+    mount(createElement(Probe, { onValue: (c: Collab) => (latest = c), socketFactory: sf }));
+    await act(async () => void (await Promise.resolve()));
+    act(() => {
+      sf.last().accept();
+      sf.last().deliver({ type: 'ack', site: latest!.client.site, seq: 0 });
+    });
+    return { sf, collab: () => latest! };
+  }
+
+  /** Fire `beforeunload` the way a browser does and report whether the page asked to stay. */
+  function unloadPrompts(): boolean {
+    const ev = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }
+
+  it('beforeunload asks the user to stay while edits are unsynced, and not otherwise', async () => {
+    const { sf, collab } = await mountProbe();
+    expect(unloadPrompts()).toBe(false); // nothing to lose
+    act(() => collab().goOffline());
+    typeInto(textarea(), 'ab');
+    expect(collab().status.unacked).toBe(2);
+    expect(unloadPrompts()).toBe(true); // a reload would drop these (new site id)
+    act(() => collab().goOnline());
+    act(() => {
+      sf.last().accept();
+      sf.last().deliver({ type: 'ack', site: collab().client.site, seq: 0 });
+      sf.last().deliver({ type: 'ack', site: collab().client.site, seq: 2 });
+    });
+    expect(collab().status.unacked).toBe(0);
+    expect(unloadPrompts()).toBe(false); // synced again: no prompt
+  });
+
+  it('the beforeunload guard is removed on unmount', async () => {
+    const { collab } = await mountProbe();
+    act(() => collab().goOffline());
+    typeInto(textarea(), 'x');
+    expect(unloadPrompts()).toBe(true);
+    act(() => root!.unmount());
+    root = createRoot(host!);
+    expect(unloadPrompts()).toBe(false);
+  });
+
+  it('the window online/offline events reach the client, and never override the manual toggle', async () => {
+    const { sf, collab } = await mountProbe();
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+    act(() => collab().goOffline());
+    act(() => void window.dispatchEvent(new Event('online')));
+    act(() => void window.dispatchEvent(new Event('offline')));
+    act(() => void window.dispatchEvent(new Event('online')));
+    expect(sf.sockets).toHaveLength(1); // the user's choice stands
+    expect(collab().status.status).toBe('offline');
+
+    act(() => collab().goOnline());
+    expect(sf.sockets).toHaveLength(2);
+    act(() => sf.last().drop(1006)); // a network failure; the next backoff timer is real, so use the event instead
+    act(() => void window.dispatchEvent(new Event('online')));
+    expect(sf.sockets).toHaveLength(3); // the hint is honoured when the user wants to be online
+  });
+
+  it('the window listeners are removed on unmount', async () => {
+    const { sf } = await mountProbe();
+    act(() => root!.unmount());
+    root = createRoot(host!);
+    act(() => void window.dispatchEvent(new Event('online')));
+    expect(sf.sockets).toHaveLength(1);
+  });
 });
 
 describe('routing', () => {

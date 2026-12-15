@@ -2,6 +2,8 @@
 body { margin: 0; background: #f7f8fa; }
 .page { display: flex; flex-direction: column; height: 100vh; }
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 16px; background: #fff; border-bottom: 1px solid #e5e7eb; font-size: 14px; }
+.unsynced { color: #b54708; font-weight: 600; }
+
 .muted { color: #57606a; }
 .error { color: #b42318; }
 .pill { padding: 2px 8px; border-radius: 10px; font-size: 12px; background: #e5e7eb; }
