@@ -473,10 +473,10 @@ Measured on the final code (Node 22, 4 clients x 300 steps):
 
 | Command | Result |
 |---|---|
-| `npm run sim` (random seed, SQLite) | 1 run in about 0.5 s of simulation, about 4 s with npm and start-up |
-| `npm run sim -- --seed 1 --runs 100 --store memory --no-shrink` | all 100 passed, 30,000 steps, 20.2 s |
-| `npm run sim -- --seed 1 --runs 100 --store sqlite --no-shrink` | all 100 passed, 30,000 steps, 33.8 s |
-| `npm run sim:chaos -- --seed 1 --runs 5` | all 5 passed, 21.8 s (about 4 to 5 s per run) |
+| `npm run sim` (random seed, SQLite) | 1 run, passed; about 2.6 s end to end including `npx` and Node start-up |
+| `npm run sim -- --seed 1 --runs 100 --store memory --no-shrink` | all 100 passed, 30,000 steps, 20.2 s and 24.6 s in two runs |
+| `npm run sim -- --seed 1 --runs 100 --store sqlite --no-shrink` | all 100 passed, 30,000 steps, 33.8 s and 38.6 s in two runs |
+| `npm run sim:chaos -- --seed 1 --runs 5` | all 5 passed, 21.8 s and 22.1 s in two runs (about 4 to 5 s per run) |
 
 Those are 200 simulated runs and 5 chaos runs. Over the whole project more were run while developing, and the soaks found one real bug (section 9). Passing runs show **no violation was found in those seeds**. They do not show there is none.
 
