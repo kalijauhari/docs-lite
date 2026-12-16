@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Hard bound on the whole job (the full suite takes well under a minute locally).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # Per-test timeout is vitest's 5 s default; the step bound stops a hung run early.
+      - run: npm test
+        timeout-minutes: 8
+      # Short deterministic simulation (fixed seed) as an extra smoke check.
+      - run: npm run sim -- --seed 1 --runs 5 --store sqlite --no-shrink
+        timeout-minutes: 3

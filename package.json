@@ -1,9 +1,17 @@
 {
   "name": "google-docs-lite",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "Real-time collaborative text editor built on a hand-written RGA CRDT.",
+  "license": "MIT",
+  "keywords": [
+    "crdt",
+    "rga",
+    "collaborative-editing",
+    "websocket",
+    "eventual-consistency"
+  ],
   "engines": {
     "node": ">=22 <23"
   },
