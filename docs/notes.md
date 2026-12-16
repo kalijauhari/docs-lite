@@ -446,6 +446,20 @@ exactly as described below), so use it: click **Go offline** in tab A (status be
 edit in A, optionally edit in B, then stop and restart the server (`Ctrl+C`, `npm run dev`), click **Go online** in A (it reconnects immediately,
 no backoff wait) and confirm A's edit merges with nothing duplicated (ops are deduplicated by `(site, seq)`).
 
+**To exercise the "behind the compaction floor" (snapshot) path by hand**, start the server with a tiny snapshot interval, e.g. in PowerShell
+`$env:SNAPSHOT_EVERY_OPS='10'; npm run dev` (bash: `SNAPSHOT_EVERY_OPS=10 npm run dev`). Go offline in tab A, type more than 10 characters in tab B
+(the counter counts ops, i.e. one per inserted or deleted character; `npm run db:inspect` shows the floor moving), then **Go online** in A: it should receive a snapshot,
+merge it, and keep its own unsynced edits. The variable name is verified against [`apps/server/src/main.ts`](../apps/server/src/main.ts).
+
+### Server environment variables (all read in `apps/server/src/main.ts`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `3001` | WebSocket/HTTP port |
+| `HOST` | `0.0.0.0` | bind address |
+| `DB_PATH` | `<repo>/data/docs.db` | SQLite file (relative values resolve against the cwd) |
+| `SNAPSHOT_EVERY_OPS` | `1000` (relay default) | acked ops between snapshots/compactions |
+
 ## M6: offline/reconnect semantics, deterministic simulation, real-WebSocket chaos
 
 ### Offline toggle: what M3 had vs what M6 changed
