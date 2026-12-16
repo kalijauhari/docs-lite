@@ -607,3 +607,33 @@ each is a **semver-major** jump (vitest 2 -> 5, vite 5 -> 8), which M7 does not 
 | `esbuild` <=0.24.2 (via vite) | moderate | no | no | dev server accepts cross-origin requests; same exposure as vite | not fixed |
 
 Nothing was auto-fixed, so no re-run was needed for audit changes. Upgrading vitest/vite is listed under future work.
+### Fresh-clone check (committed HEAD cloned to a temp dir, Node 22.24 via `npx -p node@22`)
+
+| Step | Result |
+|---|---|
+| `npm ci` (first attempt, no `.npmrc`) | **FAILED**: npm ran `node-gyp rebuild` for `better-sqlite3` 13.2.0 and aborted ("Could not find any Visual Studio installation": the machine has VS 2026 without a C++ toolset). The package ships `prebuilds/win32-x64.node` and its `package.json` has `gypfile:false`, so it should not need a compiler. Reproduced 3 times. `npm ci --ignore-scripts` succeeded and the prebuilt binary loaded |
+| Fix | `.npmrc` with `ignore-scripts=true` (commit `be6ea4e`). Only three lockfile entries have install scripts: `esbuild` (two versions) and `fsevents` (macOS only) |
+| `npm ci` (with fix) | OK, 0 gyp output, 58.9 s, prebuilt binary present |
+| `npm test` | 606 passed / 0 failed / 23 files (74.8 s wall incl. start-up) |
+| `npm run typecheck` | 0 errors |
+| `npm run sim` | PASS (random seed, SQLite) |
+| `npm run sim:chaos -- --seed 1 --runs 2` | 2 passed, 8.9 s |
+| `npm run db:inspect -- <missing file>` | exits 1 with "no database at ..." (intended) |
+| `npm run dev` smoke | relay `/healthz` returned `{"ok":true,"rooms":0}`; Vite served `/doc/demo` (200, has `#root` and a module script); a real WebSocket `join` returned `sync,ack` both directly (`:3001/ws`) and through the Vite proxy (`:5173/ws`) |
+
+Not verified: a browser was not driven (no screenshot, no by-eye check of the cursor overlay), the CI workflow has never run on GitHub (Linux
+runner, `npm ci` with `ignore-scripts`; the Linux prebuilt binary and esbuild without its install script are untested here), and nothing was run on
+macOS or Linux.
+
+### README claims that could not be verified (and what was done)
+
+| Claim area | Status |
+|---|---|
+| Demo GIF / screenshot | placeholder only; the author adds the media |
+| "Offline toggle, cursors, live sync in two tabs" | covered by tests and the dev smoke above, but **not driven in a real browser by me**; the manual by-eye checklist in the M4 section is still the check for overlay alignment |
+| OT statements (production use, hard-to-get-right peer-to-peer algorithms) | general background, not checked against sources here; the README words them cautiously and says so |
+| Prototype-name site id "bug" | recorded in M1 as a hazard designed against, **not** as a failing test; the README says that explicitly instead of calling it a test discovery |
+| WAL `synchronous=FULL` cost | re-measured on the final code (3 runs); absolute values differ from the M5 table (2.4 ms vs ~1 ms median), so the README gives ranges and says they vary |
+| `Doc.fromSnapshot` at 50k | re-measured: 895 to 1,046 ms (3 runs), M5 said 631 ms; both reported |
+| Power-loss durability | rests on SQLite's documented WAL+FULL behaviour; no test can show it (SIGKILL only proves process crash) |
+| Linux / macOS install and CI | not run |

@@ -42,6 +42,9 @@ Then open two tabs on <http://localhost:5173/doc/demo>. You should see:
 
 **Node version.** Use Node 22 LTS. On Node 24.15 / Windows the vitest worker for the WebSocket suite intermittently died with `0xC0000409` (a native fast-fail, no assertion failure). The evidence and the decision are in [`docs/notes.md`](docs/notes.md#test-environment-finding-honest-note). A bare "Worker exited unexpectedly" on Node 24 is that known problem; a failure with an assertion message is real.
 
+**Install scripts are disabled** by the repo's [`.npmrc`](.npmrc) (`ignore-scripts=true`). On a clean `npm ci`, npm tried to compile `better-sqlite3` with node-gyp even though the package ships a prebuilt Windows binary, and that failed on a machine with no C++ toolchain. Skipping install scripts makes it load the prebuilt binary. Nothing in this repo needs an install script. If you want to build a native module from source, run `npm rebuild <name> --ignore-scripts=false`. I verified this on Windows x64 only; other platforms are covered by the package's own prebuilds list (linux x64/arm64, macOS x64/arm64, win arm64) but I did not run them.
+
+
 ### Scripts (all from the repo root)
 
 | Command | What it does |
