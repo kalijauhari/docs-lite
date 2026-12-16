@@ -589,3 +589,21 @@ its invariants; the mutants are how that was measured. Mutant 2 of M5 (ack befor
 - The model is TCP-shaped and single-process; see "What the sim does NOT model".
 - The chaos run is not reproducible bit for bit.
 - A relay that restarts while a `join` is in flight is handled by the same reconnect path, but its timing is only covered by the sim, not by a hand-written test.
+
+## M7: polish, audit, fresh clone
+
+### npm audit triage (run on the final lockfile; `--force` never used)
+
+`npm audit` reports 6 findings (3 moderate, 1 high, 2 critical). `npm audit --omit=dev` reports **0**, as does `--omit=dev` on the server workspace: nothing
+that ships to or runs in production (express, ws, better-sqlite3, react) is flagged. Every finding is in the dev toolchain. The tool's only offered fix for
+each is a **semver-major** jump (vitest 2 -> 5, vite 5 -> 8), which M7 does not take: it is a toolchain migration, not a safe patch.
+
+| Package (path) | Sev | Reaches runtime? | Non-breaking fix? | Reachable in this repo? | Decision |
+|---|---|---|---|---|---|
+| `vitest` 2.1.9 (direct, dev) | critical | no | no (needs vitest 5) | The advisories concern the Vitest **UI server** and `vi.mock` redirects. The repo uses neither: no `vi.mock`/`vi.doMock`, no `@vitest/ui`, tests run via `vitest run` only | not fixed, documented |
+| `@vitest/mocker`, `vite-node` (via vitest) | moderate | no | no | same as above | not fixed |
+| `tinypool` (via vitest) | critical | no | no | prototype-pollution gadget through worker *options*; options are fixed in `vitest.config.ts`, not attacker-controlled | not fixed |
+| `vite` 5.4.21 (direct, client dev) | high | no (dev server only, not in the built bundle) | no (needs vite 8) | The advisories are about the **dev server** (path traversal / fs.deny bypass / cross-origin requests). **This one is reachable if you run `npm run dev` on an untrusted network**: `vite.config.ts` sets `host: true` so a second device can open the demo. Run it on a trusted network, or set `host: false` | not fixed, documented |
+| `esbuild` <=0.24.2 (via vite) | moderate | no | no | dev server accepts cross-origin requests; same exposure as vite | not fixed |
+
+Nothing was auto-fixed, so no re-run was needed for audit changes. Upgrading vitest/vite is listed under future work.
