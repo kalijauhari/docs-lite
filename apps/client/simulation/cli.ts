@@ -71,7 +71,7 @@ export function summary(r: SimResult): string {
     `  steps ${s.stepsRun}/${r.plan.length} (${kinds})`,
     `  virtual time ${(s.virtualMs / 1000).toFixed(0)}s, ${s.events} events, wall ${s.wallMs}ms`,
     `  faults: ${s.restarts} restart(s), ${s.drops} drop(s), ${s.partitions} partition(s) (${s.tcpResets} became TCP resets, ${s.heldFrames} frames held), ${s.connectFails}/${s.connects} connects failed`,
-    `  traffic: ${s.framesToServer} frames up, ${s.framesToClient} down, ${s.snapshotsSaved} snapshot(s) saved`,
+    `  traffic: ${s.framesToServer} frames up, ${s.framesToClient} down, ${s.snapshotsSaved} snapshot(s) saved, ${s.resentOps} duplicate op(s) reached the store`,
     `  paths: ${Object.entries(s.paths).map(([k, n]) => `${k} x${n}`).join('; ') || '(none)'}`,
     `  result: ${s.finalChars} chars from ${s.finalOps} ops`,
   ].join('\n');

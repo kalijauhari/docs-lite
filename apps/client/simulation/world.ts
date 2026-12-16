@@ -17,7 +17,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Doc, type Snapshot } from '@docs-lite/crdt';
+import { Doc, type Op, type Snapshot } from '@docs-lite/crdt';
 import { sameCursorState } from './util.js';
 import { applyEditStep } from './edit.js';
 import { CollabClient } from '../src/collab.js';
@@ -49,6 +49,8 @@ export interface SimStats {
   wallMs: number;
   restarts: number;
   snapshotsSaved: number;
+  /** Ops that reached the store a second time (resent after a lost ack or a reconnect) and had to be deduplicated. */
+  resentOps: number;
   connects: number;
   connectFails: number;
   drops: number;
@@ -93,6 +95,8 @@ interface SimClient {
 
 interface Counters {
   snapshots: number;
+  /** Ops the relay was handed that the store already held (resends after a lost ack / reconnect). */
+  resent: number;
 }
 
 class CountingSqlite extends SqliteStore {
@@ -106,6 +110,10 @@ class CountingSqlite extends SqliteStore {
     super.saveSnapshot(docId, snapshot);
     this.counters.snapshots++;
   }
+  override appendOps(docId: string, ops: readonly Op[]): void {
+    this.counters.resent += countResent(this.stateVector(docId), ops);
+    super.appendOps(docId, ops);
+  }
 }
 
 class CountingMemory extends InMemoryStore {
@@ -116,6 +124,17 @@ class CountingMemory extends InMemoryStore {
     super.saveSnapshot(docId, snapshot);
     this.counters.snapshots++;
   }
+  override appendOps(docId: string, ops: readonly Op[]): void {
+    this.counters.resent += countResent(this.stateVector(docId), ops);
+    super.appendOps(docId, ops);
+  }
+}
+
+/** Ops in a batch the store already holds: a client resent something that was stored (the dedupe path). */
+function countResent(sv: Record<string, number>, ops: readonly Op[]): number {
+  let n = 0;
+  for (const op of ops) if (op.seq <= (sv[op.site] ?? 0)) n++;
+  return n;
 }
 
 export class World {
@@ -123,7 +142,7 @@ export class World {
   readonly rng: Rng;
   readonly net: SimNet;
   readonly clients: SimClient[] = [];
-  private readonly counters: Counters = { snapshots: 0 };
+  private readonly counters: Counters = { snapshots: 0, resent: 0 };
   private readonly dir: string;
   private memStore: InMemoryStore | null = null;
   private store: Store | null = null;
@@ -348,8 +367,9 @@ export class World {
     const seen = new Map<string, number>();
     for (const op of tail) {
       const k = `${op.site}#${op.seq}`;
-      if (seen.has(k) && seen.get(op.site)! >= op.seq) throw new InvariantError('duplicate-op-stored', `op ${k} is stored more than once`);
-      const expect = (seen.get(op.site) ?? base[op.site] ?? 0) + 1;
+      const prev = seen.get(op.site) ?? base[op.site] ?? 0;
+      if (op.seq <= prev) throw new InvariantError('duplicate-op-stored', `op ${k} is stored more than once (the log already reached ${prev})`);
+      const expect = prev + 1;
       if (op.seq !== expect) throw new InvariantError('log-gap', `log for ${op.site} jumps to seq ${op.seq}, expected ${expect}`);
       seen.set(op.site, op.seq);
     }
@@ -449,6 +469,7 @@ export class World {
       wallMs,
       restarts: n.restarts,
       snapshotsSaved: this.counters.snapshots,
+      resentOps: this.counters.resent,
       connects: n.connects,
       connectFails: n.connectFails,
       drops: n.drops,
