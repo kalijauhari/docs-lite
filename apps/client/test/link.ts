@@ -37,6 +37,14 @@ export class Link {
   /** Set when the relay closed this link: its close code. */
   closedByRelay: number | null = null;
   serverOpen = false;
+  /**
+   * A SLOW path: when the client hangs up, the bytes it already wrote (and its close) are NOT delivered at once; they
+   * arrive when the test calls `deliverToServer()`. That is a connection the client abandoned while its `join` was
+   * still crawling through the network, and it can then arrive after a NEWER connection's join (different TCP
+   * connections do not keep order between them).
+   */
+  slow = false;
+  private pendingHangup = false;
   readonly client: ClientEnd;
   private rc: RelayConnection | null = null;
 
@@ -75,6 +83,13 @@ export class Link {
         continue;
       }
       this.rc!.message(data, false);
+    }
+    if (this.pendingHangup && this.toServer.length === 0) {
+      this.pendingHangup = false;
+      if (this.serverOpen) {
+        this.serverOpen = false;
+        this.rc?.closed();
+      }
     }
     return done;
   }
@@ -136,6 +151,11 @@ export class Link {
 
   /** Called by the client socket's `close()`: data already written is still delivered first (TCP), then it hangs up. */
   clientHangsUp(): void {
+    if (this.slow) {
+      this.client.readyState = 3;
+      this.pendingHangup = true;
+      return;
+    }
     this.deliverToServer();
     if (this.serverOpen) {
       this.serverOpen = false;

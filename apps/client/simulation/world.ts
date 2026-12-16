@@ -87,6 +87,8 @@ interface SimClient {
   ta: SimTextarea;
   domViolations: string[];
   everSuperseded: boolean;
+  /** The user clicked "Go offline" and has not clicked "Go online" since. */
+  userOffline: boolean;
 }
 
 interface Counters {
@@ -157,7 +159,7 @@ export class World {
     });
     const ctrl = new EditorController(client);
     const ta = new SimTextarea(ctrl);
-    const sc: SimClient = { idx, site, client, ctrl, ta, domViolations: [], everSuperseded: false };
+    const sc: SimClient = { idx, site, client, ctrl, ta, domViolations: [], everSuperseded: false, userOffline: false };
     client.subscribe(() => {
       if (client.getState().status === 'superseded') sc.everSuperseded = true;
       if (ta.value !== client.doc.text()) sc.domViolations.push(`${site}: textarea ${JSON.stringify(ta.value)} != doc ${JSON.stringify(client.doc.text())}`);
@@ -228,9 +230,11 @@ export class World {
     switch (s.kind) {
       case 'offline':
         c.client.goOffline();
+        c.userOffline = true;
         return;
       case 'online':
         c.client.goOnline();
+        c.userOffline = false;
         return;
       case 'netEvent':
         c.client.networkChanged(s.online);
@@ -249,6 +253,11 @@ export class World {
   private checkContinuous(): void {
     for (const c of this.clients) {
       if (c.everSuperseded) throw new InvariantError('spurious-supersede', `${c.site} was told it was superseded, but no other connection uses its site id: it was displaced by one of its OWN stale connections`);
+      // "Go offline" means offline: nothing (a browser `online` event, a backoff timer, a stale close) may bring the
+      // client back until the user clicks "Go online". Checked after every step AND every wait.
+      if (c.userOffline && c.client.getState().status !== 'offline') {
+        throw new InvariantError('offline-not-honoured', `${c.site}: the user took it offline, but its status is "${c.client.getState().status}"`);
+      }
       if (c.domViolations.length > 0) throw new InvariantError('dom-doc-mismatch', c.domViolations[0]!);
       const issued = c.client.doc.stateVector()[c.site] ?? 0;
       const acked = this.net.ackedMax.get(c.site) ?? 0;
@@ -280,7 +289,10 @@ export class World {
       this.pendingStart = null;
       await this.startServer(this.cfg.snapshotEvery);
     }
-    for (const c of this.clients) if (c.client.getState().status === 'offline') c.client.goOnline(); // the user "clicks Go online"
+    for (const c of this.clients) {
+      if (c.client.getState().status === 'offline') c.client.goOnline(); // the user "clicks Go online"
+      c.userOffline = false;
+    }
 
     const BUDGET = 15 * 60_000;
     for (let attempt = 0; ; attempt++) {

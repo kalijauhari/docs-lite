@@ -380,6 +380,48 @@ describe('5. superseded (1008) does not reconnect-loop', () => {
     expect(t2.client.getState().status).toBe('superseded');
     void SUPERSEDED_REASON;
   });
+
+  it('REGRESSION (sim seed 59): a STALE join from a connection the client already abandoned must not evict its live one', async () => {
+    // The client opens connection 1, the browser reports "offline" before its join has crossed the network, the client
+    // abandons it and reconnects (connection 2, joined and online). Connection 1's join then finally arrives. Different TCP
+    // connections do not keep order between them, so that is legal. Before the fix the relay took it for a second tab:
+    // it closed the LIVE connection 2 with 1008 "superseded" and the client, correctly obeying, stayed offline for good.
+    const w = await world();
+    const a = w.add('A');
+    a.client.goOnline();
+    const l1 = a.link();
+    l1.slow = true; // what the client hangs up on keeps crawling towards the relay
+    l1.open();
+    expect(l1.toServer).toHaveLength(1); // the join, written but not delivered
+    a.client.networkChanged(false); // abandons l1
+    const l2 = a.reconnect();
+    l2.pump();
+    expect(a.client.getState().status).toBe('online');
+
+    l1.deliverToServer(); // the stale join arrives AFTER connection 2 holds the site
+    l2.pump();
+
+    expect(l2.closedByRelay).toBeNull(); // the live connection was left alone
+    expect(l1.closedByRelay).toBe(1008); // the stale one was refused
+    expect(a.client.getState()).toMatchObject({ status: 'online', lastError: null });
+    expect(w.relay.peers(DOC).map((p) => p.site)).toEqual(['A']);
+    expect(w.log.some((m) => m.includes('stale join'))).toBe(true);
+
+    // and the client is genuinely usable: an edit made now reaches the store
+    a.type('still here');
+    w.settle();
+    expect(w.logSeqs()).toHaveLength('still here'.length);
+    expect(a.client.pendingOps()).toHaveLength(0);
+  });
+
+  it('a genuinely NEWER connection with the same site id still takes over (the guard does not break real supersede)', async () => {
+    const w = await world();
+    const t1 = w.join('A', 'tab1');
+    const t2 = w.join('A', 'tab2'); // accepted later, so its id is higher
+    expect(t1.client.getState().status).toBe('superseded');
+    expect(t2.client.getState().status).toBe('online');
+    expect(w.log.some((m) => m.includes('stale join'))).toBe(false);
+  });
 });
 
 describe('6. remote ops arrive while the user edits offline: they merge on reconnect and the caret holds', () => {

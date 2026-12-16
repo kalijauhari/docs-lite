@@ -172,6 +172,13 @@ export class SimNet {
       c.kill({ clientLocal: true, serverNotified: true });
     }
     p.held.length = 0; // those frames were in the dead connection's buffers
+    // A connection that was ALREADY broken (the server restarted) may have its "your socket is dead" notification stuck in
+    // the frames just discarded. The client's OS would find out by itself at the TCP timeout, which is now: make sure it does.
+    for (const c of this.conns) {
+      if (c.clientIdx === clientIdx && c.broken && c.clientSocket.readyState !== CLOSED) {
+        this.clock.schedule(this.latency(this.rng), () => c.clientSocket.finish(1006, ''), `c${clientIdx}#${c.id} client sees reset (tcp timeout)`);
+      }
+    }
   }
 
   /** @internal Hold `fn` until the client's partition heals. Returns false if the client is not partitioned. */

@@ -23,6 +23,15 @@ describe('simulation: fixed seeds (the quick slice of `npm run sim`)', () => {
     }, 60_000);
   }
 
+  // Seeds that once found a bug. 59: a stale join evicted the live connection (product bug, fixed in the relay).
+  // 143: a restart-broken connection's reset was swallowed by a partition (a hole in the sim's network model).
+  for (const seed of [59, 143]) {
+    it(`memory store, REGRESSION seed ${seed}: passes`, async () => {
+      const r = await runSim(cfg({ seed, store: 'memory' }));
+      if (!r.ok) throw new Error(formatFailure(r, replayCommand(r.config)));
+    }, 60_000);
+  }
+
   // SQLite store: the real durable path (WAL file, atomic compaction), fewer seeds because it is slower.
   for (const seed of [100, 101, 102]) {
     it(`sqlite store, seed ${seed}: 4 clients x 300 steps converge and satisfy every invariant`, async () => {

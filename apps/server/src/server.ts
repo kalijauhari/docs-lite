@@ -132,6 +132,8 @@ export interface Relay {
 }
 
 interface ClientConn {
+  /** Accept order (monotonic per relay). A join from an OLDER connection must never displace a newer one. */
+  id: number;
   ws: RelaySocket;
   room: Room | null;
   site: string;
@@ -191,6 +193,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   const rooms = new Map<string, Room>();
   /** Every open socket, joined or not (an unjoined half-open socket must be reaped too). */
   const conns = new Set<ClientConn>();
+  let nextConnId = 0;
   /** Set by `close()`: rooms that empty during shutdown are dropped at once instead of scheduling an unload timer. */
   let closing = false;
 
@@ -316,6 +319,17 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     // upsert, never a leave-then-join flicker. The old socket is told why and gets NO `leave`
     // (it is detached first, so its close event is a no-op).
     const previous = room.clients.get(msg.site);
+    if (previous && previous.id > conn.id) {
+      // A STALE join: this socket was opened BEFORE the one that holds the site, so its client has long since
+      // moved on (it abandoned this socket and reconnected), and the join only now crawled through the network.
+      // Evicting the live connection for it would tell a healthy client "opened elsewhere" and leave it offline.
+      // The client can only have opened this socket before the other one if it has already abandoned it, so the
+      // close below normally reaches a socket nobody listens to. For two real tabs sharing a site id it is simply
+      // true: a newer connection holds the site.
+      log(`stale join for ${msg.site} refused (connection ${conn.id} is older than ${previous.id})`);
+      conn.ws.close(CLOSE.policy, SUPERSEDED_REASON);
+      return;
+    }
     if (!previous && room.clients.size >= lim.maxPeersPerRoom) {
       return reject(conn, 'room_full', 'room is full', CLOSE.tryAgainLater);
     }
@@ -484,6 +498,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
   function attach(ws: RelaySocket): RelayConnection {
     const now = clock.now();
     const conn: ClientConn = {
+      id: nextConnId++,
       ws, room: null, site: '', name: '', color: '', cursor: null,
       lastSeen: now, winStart: now, winCount: 0, overWindows: 0,
     };
