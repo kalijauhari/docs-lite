@@ -29,7 +29,7 @@
  *     client resends everything from there. Ops in a batch must all belong to the
  *     sender's own site; anything else is a protocol violation and closes the socket.
  *
- * ## Presence (M4)
+ * ## Presence
  * Presence is EPHEMERAL, in-memory only. It never touches the op log, the state vector
  * or snapshots, and a server restart starts with nobody present.
  *
@@ -73,8 +73,9 @@
  *
  * ## Known limitation
  * Site ids are generated fresh per page load. A reload therefore loses unsynced
- * offline edits (they live only in memory). Reusing a site id would require the server
- * to tell the client its last durable seq so numbering could continue; out of scope.
+ * offline edits (they live only in memory; the client shows a `beforeunload` warning while
+ * edits are unsynced). Reusing a site id would require the server to tell the client its
+ * last durable seq so numbering could continue; out of scope.
  */
 import type { Anchor, Op, Snapshot, StateVector } from '@docs-lite/crdt';
 

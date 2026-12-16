@@ -120,7 +120,7 @@ export interface Relay {
   readonly port: number;
   readonly store: Store;
   readonly http: HttpServer;
-  /** Express app, so later milestones can add static hosting. */
+  /** The Express app (currently only serves /healthz). */
   readonly app: express.Express;
   /** Number of rooms currently loaded in memory. */
   roomCount(): number;
