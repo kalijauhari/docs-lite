@@ -440,3 +440,138 @@ is what gives the ordering claim teeth.
 
 Persistence by hand: type in two tabs, Ctrl+C the server, restart, reload; kill hard with `taskkill /F` mid-typing; go offline in a tab, edit,
 restart the server, go online; and look inside the file with `npm run db:inspect`.
+
+**Corrected in M6 (step 3).** The M5 report said to stop the server as a stand-in for "offline". The real toggle exists (and since M6 behaves
+exactly as described below), so use it: click **Go offline** in tab A (status becomes `offline` at once and the "N unsynced" counter turns amber),
+edit in A, optionally edit in B, then stop and restart the server (`Ctrl+C`, `npm run dev`), click **Go online** in A (it reconnects immediately,
+no backoff wait) and confirm A's edit merges with nothing duplicated (ops are deduplicated by `(site, seq)`).
+
+## M6: offline/reconnect semantics, deterministic simulation, real-WebSocket chaos
+
+### Offline toggle: what M3 had vs what M6 changed
+
+M3 already had the "Go offline / Go online" button. `goOffline` called `ws.close(1000)` and only set status `offline` when the socket's close event
+arrived; `goOnline` reset the attempt counter and opened a socket only if none existed, so a pending backoff timer was not cancelled.
+M6 made the toggle a real semantic:
+
+- `goOffline` **detaches** the socket first: status is `offline` immediately, and a late close or late frames from that socket are ignored by the
+  stale-socket guards. It also cancels any pending reconnect timer.
+- `goOnline` cancels pending backoff and connects **now**.
+- The backoff counter resets on a **successful join** (first ack), not on the socket opening. An open that never joins does not reset it.
+- `networkChanged(online)` (the browser's `online`/`offline` events) is a **no-op while the user has the manual toggle on**. Neither event may bring
+  a client back that the user took offline. A superseded client is not revived by it either.
+- `beforeunload` asks for confirmation only while `pendingOps().length > 0`.
+- **Latent bug found while doing this:** `flush` split frames by op count only (5000). With a 64-char site id, 5000 ops exceed the relay's 1 MB frame
+  limit, so a long offline session could not sync at all (the relay closes the socket with 1009 and the client reconnects into the same failure).
+  `flush` now also splits by bytes (`FRAME_BYTE_BUDGET = maxMessageBytes / 2`). Tested with a 64-char id and 10,000 ops.
+
+### The simulation (`npm run sim`)
+
+`apps/client/simulation/`. Everything real except the network and the clock:
+
+- **Real:** `CollabClient`, `EditorController`, the text binding (driven through a simulated textarea), the relay (`relay.attach`, no listener), and
+  the store (a real SQLite file, or `InMemoryStore` with `--store memory`).
+- **Virtual:** the clock (`VirtualClock`, one event queue; client timers and the relay's `Scheduler` both run on it), the PRNG (mulberry32 with
+  labelled forks so adding a random choice in one place does not shift any other stream), and the network (`SimNet`).
+- **Network model (TCP-shaped):** frames on one connection arrive in order and are never lost while it is up; different connections reorder against
+  each other; latency with spikes; a **partition** holds frames and delivers them on heal, or resets the connection if it outlasts a TCP timeout;
+  connect attempts into a partition time out; **drop** = RST; **server restart** kills every connection and refuses new ones until it is back (the
+  relay is rebuilt from the same store); close-handshake timeouts; and **duplicate delivery** of client `op` frames (an at-least-once hop).
+- **Plan:** a seeded list of steps (type, erase, move selection, offline, online, browser online/offline event, drop, partition, restart, idle) with
+  a virtual-time gap between them. Typing goes through the real binding, so emoji (surrogate pairs), newlines and combining marks occur.
+- **Invariants checked continuously** (after every step and every wait): no `spurious-supersede`, `offline-not-honoured`, `backoff-not-reset`,
+  `dom-doc-mismatch`, `ack-beyond-issued`, `server-error-log`, and at every restart `acked-op-lost`.
+- **End-state invariants** after healing everything and draining: (1) all client texts and full CRDT states identical; (2) every acked op is in the
+  store exactly once per `(site, seq)` (`acked-op-lost`, `duplicate-op-stored`, `log-gap`); (3) no unsynced ops; (4) the store replayed
+  (snapshot + tail) equals the clients, and a **fresh joiner** gets the same document; (5) presence rows and every client's peer table contain exactly
+  the live sites (no ghosts, none missing, cursors equal to what each owner holds).
+- **Budget and watchdog:** a step budget, a per-run wall budget, an event cap and a virtual-time convergence budget (15 min). A stall becomes a
+  `StallError` carrying the last events, never a hang.
+- **Reproduction:** the seed is printed first; on failure it is printed again with the exact replay command (POSIX and PowerShell forms). A
+  ddmin-style **shrinker** reduces a failing plan to the steps that matter (bounded, and it only keeps candidates that fail with the *same* invariant).
+- `SEED`, `CLIENTS`, `STEPS`, `RUNS`, `STORE`, `SNAPSHOT_EVERY` env vars or the matching `--flags`; `--no-shrink`.
+
+**What the sim does NOT model (on purpose):** clock skew (heartbeats compare each side's own clock); byte-level corruption or truncated frames; power
+loss and torn disk writes (only whole-process death is modelled, and a restart rebuilds from what the store reports durable); loss of a frame *inside* a
+live connection (TCP does not do that; the protocol's `resync` path is covered by a unit test instead); a page reload (new site id, so unsynced
+offline edits are lost, a documented limitation); malicious clients; and multiple relays.
+
+### Real-WebSocket chaos (`npm run sim:chaos`)
+
+Same plan generator and the same end-state checks, but real `ws` sockets and a real relay on real time, behind a small `net`-only TCP proxy
+(`proxy.ts`) that **delays** bytes (order preserved per direction), **severs** a connection (RST), or **half-opens** it (stays open at both ends,
+silently swallows everything; only heartbeats find it). Heartbeats are shortened to 100 ms. It checks that the real stack matches the model.
+It is *not* deterministic: a seed fixes the plan and the victims, not the interleaving. Server restarts are skipped (the port would have to be
+reclaimed; the virtual sim and `persistence.integration` cover them). Pacing between steps is the fault schedule, not a wait for a result; convergence
+is awaited by subscription with a watchdog.
+
+### Reconnect checklist (`apps/client/test/reconnect.test.ts`, 22 tests)
+
+The real client talks to the real relay through `test/link.ts`, a manual network where every frame waits in a queue until the test delivers it. That
+lets a test aim at a state the random sim reaches only by luck: "the relay stored the batch and wrote the ack, the ack is still on the wire".
+Covered: disconnect before / during / after an ack (including a partial batch); server restart while offline (SQLite); behind the compaction floor vs not
+vs exactly at it; a `resync` mid-reconnect, late, and after a real gap; superseded (1008) does not loop (10 simulated minutes, browser events, and a
+deliberate takeover); remote ops while editing offline with the caret and a non-collapsed selection preserved; and 10,000 offline ops with a 1-char and a
+64-char site id (order, frame limits, no duplicates, no 1009), plus a link that dies mid-flush and resumes where the relay stopped.
+
+### Bugs found by the sim
+
+1. **Stale join evicts the live connection (REAL PRODUCT BUG). Seed 59** (`SEED=59 CLIENTS=4 STEPS=300 STORE=memory npm run sim`, minimal plan of 4
+   steps: `c3` types, then the browser reports `offline` while its `join` is still crossing the network).
+   - *What happened:* the client opened connection N, the browser said "offline" before N's `join` arrived, so the client abandoned N and reconnected
+     (N+1, joined, online). N's `join` then reached the relay *after* N+1's (different TCP connections keep no order between them). The relay saw a
+     second connection for an already-held site, took it for a second tab, and closed the **live** N+1 with `1008 superseded`. The client obeyed the
+     supersede rule and stayed offline until the user clicked "Go online".
+   - *Root cause:* the relay decided "who is newer" by arrival of the `join`, not by when the connection was accepted.
+   - *Fix:* each connection gets a monotonic accept id; a `join` from a connection **older** than the one that holds the site is refused (closed
+     1008) instead of displacing it. A genuinely newer connection (a second tab) still takes over. `apps/server/src/server.ts`.
+   - *Regression tests:* `reconnect.test.ts` "REGRESSION (sim seed 59)" (fails without the fix, verified with `git stash`), "a genuinely NEWER
+     connection still takes over", and seed 59 pinned in `sim.deterministic.test.ts`.
+   - *Why nothing else caught it:* it needs the *relay's* view (join order across two connections of one client); client-only fakes cannot produce it, and
+     the real-WS tests never abandon a connection with a join in flight.
+2. **Sim network hole (not a product bug). Seed 143.** After a server restart a connection is dead, but its "your socket is gone" notification was a
+   frame held by a partition; when the partition then ended in a TCP reset, those held frames were discarded and nobody told the client's socket. The
+   client sat in `connecting` forever with no event pending (`did-not-quiesce`). A real OS notices at the TCP timeout; the model now does too.
+   Pinned as a regression seed. This is listed because a sim that deadlocks on its own model gives false failures, which erodes trust in real ones.
+3. **Sim blind spots found by the mutants (fixed in the sim, not the product):** the sim could not see (a) a client that came back after the user took
+   it offline, (b) a backoff counter that is never reset, (c) the relay's `(site, seq)` dedupe, because no honest client resends a stored op (the join
+   ack tells it what the relay holds). New invariants `offline-not-honoured` and `backoff-not-reset`, a `duplicateChance` fault (a client op frame
+   delivered twice), and a counter of duplicate ops reaching the store (2,440 over 150 runs, all absorbed).
+
+No other product bug was found. Final-code soaks: 358 runs, 123,000 steps (listed under Numbers), plus a few hundred more runs while developing. Seed 59 was found at run 59 of the first soak.
+
+### Mutants (M6): all seven killed, each by the suite AND by the sim
+
+Each was applied alone, run against the full suite and `npm run sim`, then restored (`git checkout`, `git status`, grep for `MUTANT`).
+
+| # | Mutant | Suite failures | Sim (default budget) |
+|---|--------|----------------|----------------------|
+| 1 | reconnect does not resend unacked ops (`sentUpTo` jumps to the end of the outbox) | 38 in 5 files | `did-not-quiesce`, seed 1 |
+| 2 | outbox trimmed on send, not on ack | 27 in 4 files | `did-not-quiesce`, seed 1 |
+| 3 | manual offline does not block `networkChanged` | 5 (collab, editor.dom, reconnect) | **first run: NOT caught** by the sim; after adding `offline-not-honoured`: seed 1, step 68 |
+| 4 | backoff never reset on a successful join | 2 (collab) | **first run: NOT caught**; after adding `backoff-not-reset`: seed 1, step 65 |
+| 5 | server dedupe removed (`planAppend` stores a resend again) | 11 in 7 files | **first run: NOT caught**; after adding duplicate delivery: `server-error-log`, seed 2 (memory) and seed 1 (sqlite) |
+| 6 | snapshot fallback skipped when behind the floor (empty diff instead) | 25 in 6 files | `did-not-quiesce`, seed 1 |
+| 7 | CRDT tie-break broken (`compareIds` ignores the site id) | 43 in 13 files (10 are the CRDT property tests) | `convergence`, seed 1, **with the CRDT unit tests out of the picture** |
+
+Mutants 3, 4 and 5 are the useful ones: they survived the sim at first, and each exposed an invariant or fault the sim lacked. The sim is only as good as
+its invariants; the mutants are how that was measured. Mutant 2 of M5 (ack before persist) was also strengthened this milestone: 1 failing test before, **8 now**
+(6 in `durability.order`, 1 in `persistence.integration`, 1 in `crash.integration`).
+
+### Numbers (Node 22, Windows)
+
+- Full suite: **606 tests in 23 files, 39 s** (M5 baseline 525 / 19). Added: `durability.order` 7, `crash.integration` +1, `collab` +15, `editor.dom` +4,
+  `reconnect` 22, `sim.deterministic` 29, `chaos` 4.
+- `npm run sim` default (4 clients x 300 steps, SQLite): about 0.3 s of simulation, about 2 s with npm and Node start-up. Averaged over the soaks below, a
+  4-client x 300-step run takes about 0.2 s on memory and 0.25 s on SQLite.
+- Soaks, all green on the final code: memory seeds 1 to 250 (75,000 steps, 50 s); memory 6 clients x 400 steps, seeds 1000 to 1059 (24,000 steps, 20 s); SQLite
+  seeds 100 to 139 (12,000 steps, 10 s); SQLite 8 clients x 1,500 steps, seeds 7000 to 7007 (12,000 steps, 24 s). Chaos: 12 runs of 4 clients x 200 steps on SQLite
+  (about 3 s each, 36.7 s total), each with 4 to 12 severed and 4 to 9 half-open connections.
+- The `npm test` slice: 8 memory seeds + 2 regression seeds + 3 SQLite seeds, determinism, watchdog, shrinker, CLI; and 3 chaos seeds. About 7 s and 14 s.
+
+### Known limitations (M6)
+
+- A reload creates a new site id, so unsynced offline edits are lost (documented; the outbox is not persisted on purpose).
+- The model is TCP-shaped and single-process; see "What the sim does NOT model".
+- The chaos run is not reproducible bit for bit.
+- A relay that restarts while a `join` is in flight is handled by the same reconnect path, but its timing is only covered by the sim, not by a hand-written test.
