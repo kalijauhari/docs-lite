@@ -258,6 +258,10 @@ export class World {
       if (c.userOffline && c.client.getState().status !== 'offline') {
         throw new InvariantError('offline-not-honoured', `${c.site}: the user took it offline, but its status is "${c.client.getState().status}"`);
       }
+      // Backoff belongs to a run of FAILED attempts. A client that is online has just succeeded, so its counter is 0;
+      // if it is not, the next outage starts from an inflated delay (and an outage-free client is penalised for old ones).
+      const st = c.client.getState();
+      if (st.status === 'online' && st.attempt !== 0) throw new InvariantError('backoff-not-reset', `${c.site}: online with reconnect attempt counter ${st.attempt}`);
       if (c.domViolations.length > 0) throw new InvariantError('dom-doc-mismatch', c.domViolations[0]!);
       const issued = c.client.doc.stateVector()[c.site] ?? 0;
       const acked = this.net.ackedMax.get(c.site) ?? 0;
