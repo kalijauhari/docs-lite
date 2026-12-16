@@ -33,6 +33,16 @@ export interface NetConfig {
   tcpTimeoutMs: [number, number];
   /** `ws` gives up on a close handshake after this long (30 s by default). */
   closeTimeoutMs: number;
+  /**
+   * Chance that a client->relay `op` frame is delivered a SECOND time, later, on the same connection (an at-least-once
+   * hop: a retrying proxy, a middlebox, a client library that resends on a lost ack). TCP alone never does this and the
+   * protocol itself never resends a stored op (the join ack tells the client what the relay holds), so without this fault
+   * the relay's `(site, seq)` dedupe is never exercised by the sim. It is a defence-in-depth property, and this is how it
+   * is tested end to end.
+   */
+  duplicateChance: number;
+  /** A duplicate arrives this long after the original. */
+  duplicateDelayMs: [number, number];
 }
 
 export const DEFAULT_NET: NetConfig = {
@@ -43,6 +53,8 @@ export const DEFAULT_NET: NetConfig = {
   connectFailMs: [1000, 6000],
   tcpTimeoutMs: [15_000, 60_000],
   closeTimeoutMs: 30_000,
+  duplicateChance: 0.02,
+  duplicateDelayMs: [0, 3000],
 };
 
 const CONNECTING = 0;
@@ -64,6 +76,7 @@ export interface NetStats {
   restarts: number;
   partitions: number;
   heldFrames: number;
+  duplicates: number;
   framesToServer: number;
   framesToClient: number;
 }
@@ -79,7 +92,9 @@ export class SimNet {
   }
   /** Highest seq the relay ever ACKED for each site (recorded when the ack is written, not when it arrives). */
   readonly ackedMax = new Map<string, number>();
-  readonly stats: NetStats = { connects: 0, connectFails: 0, drops: 0, resets: 0, restarts: 0, partitions: 0, heldFrames: 0, framesToServer: 0, framesToClient: 0 };
+  readonly stats: NetStats = { connects: 0, connectFails: 0, drops: 0, resets: 0, restarts: 0, partitions: 0, heldFrames: 0, duplicates: 0, framesToServer: 0, framesToClient: 0 };
+  /** Its own stream, so deciding whether to duplicate a frame never shifts any other random choice. */
+  readonly dupRng: Rng;
   private readonly partitions = new Map<number, Partition>();
   private nextConnId = 0;
 
@@ -87,7 +102,9 @@ export class SimNet {
     readonly clock: VirtualClock,
     private readonly rng: Rng,
     readonly cfg: NetConfig = DEFAULT_NET,
-  ) {}
+  ) {
+    this.dupRng = rng.fork('duplicates');
+  }
 
   latency(rng: Rng): number {
     const c = this.cfg;
@@ -288,6 +305,17 @@ export class SimConn {
     this.wire('c2s', m.type, () => {
       if (this.serverOpen) this.rc?.message(data, false);
     });
+    if (m.type === 'op' && this.net.dupRng.chance(this.net.cfg.duplicateChance)) {
+      const [lo, hi] = this.net.cfg.duplicateDelayMs;
+      this.net.stats.duplicates++;
+      this.net.clock.schedule(this.net.dupRng.between(lo, hi), () => {
+        if (this.broken) return;
+        const run = (): void => {
+          if (!this.broken && this.serverOpen) this.rc?.message(data, false); // the same bytes, again
+        };
+        if (!this.net.holdIfPartitioned(this.clientIdx, run)) run();
+      }, `${this.tag} c2s op (DUPLICATE delivery)`);
+    }
   }
 
   clientClose(code: number, reason: string): void {
