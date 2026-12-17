@@ -222,7 +222,7 @@ sanitizing (2), trusting `beforeinput` without verification (17).
    caret anchors to, the promise must be renewed.
 2. **Escape in the name box renamed you.** `Escape` called `blur()`, `onBlur` ran `commit()` synchronously with the STALE draft
    (state updates are not applied yet) and sent the half-typed name. Found by the new DOM test. Fix: a `cancelled` ref makes that blur a cancel.
-3. **Test bug:** `'xé😀'[i]` indexes UTF-16 units and produced a lone surrogate; use an array of code points.
+3. **Test bug:** `'xÃ©ðŸ˜€'[i]` indexes UTF-16 units and produced a lone surrogate; use an array of code points.
 4. **Test-time reasoning bug:** `ManualTimers.advance(10_000)` itself fires the pending reconnect timer, so a following
    `fireTimeout()` threw "no pending timeout". A "pong inside the window" test had a vacuous assertion; rewritten to assert
    ping -> pong inside window -> still online and not closed.
@@ -282,7 +282,7 @@ Overlay alignment, per remote peer (use a second tab typing into the same doc):
 4. **Blank lines / trailing newline:** a caret after a final `\n` sits on the new empty line, not one line up.
 5. **Labels near edges:** at the first line the label flips BELOW the caret; near the right edge it grows leftwards; it fades out
    after a moment and re-appears when the peer moves.
-6. **Emoji:** a caret after `😀` or a ZWJ family emoji sits after the whole glyph, not inside it.
+6. **Emoji:** a caret after `ðŸ˜€` or a ZWJ family emoji sits after the whole glyph, not inside it.
 7. **Zoom 150%/200%:** carets stay on the right line (labels may be a few px off: known).
 
 ## M5: SQLite persistence, snapshots, compaction
@@ -612,7 +612,7 @@ Nothing was auto-fixed, so no re-run was needed for audit changes. Upgrading vit
 | Step | Result |
 |---|---|
 | `npm ci` (first attempt, no `.npmrc`) | **FAILED**: npm ran `node-gyp rebuild` for `better-sqlite3` 13.2.0 and aborted ("Could not find any Visual Studio installation": the machine has VS 2026 without a C++ toolset). The package ships `prebuilds/win32-x64.node` and its `package.json` has `gypfile:false`, so it should not need a compiler. Reproduced 3 times. `npm ci --ignore-scripts` succeeded and the prebuilt binary loaded |
-| Fix | `.npmrc` with `ignore-scripts=true` (commit `be6ea4e`). Only three lockfile entries have install scripts: `esbuild` (two versions) and `fsevents` (macOS only) |
+| Fix | `.npmrc` with `ignore-scripts=true` (commit `be6ea4e`). Only three lockfile entries have install scripts: `esbuild` (two versions) and `fsevents` (macOS only). Root cause: see "Why ignore-scripts" below |
 | `npm ci` (with fix) | OK, 0 gyp output, 58.9 s, prebuilt binary present |
 | `npm test` | 606 passed / 0 failed / 23 files (74.8 s wall incl. start-up) |
 | `npm run typecheck` | 0 errors |
@@ -621,9 +621,7 @@ Nothing was auto-fixed, so no re-run was needed for audit changes. Upgrading vit
 | `npm run db:inspect -- <missing file>` | exits 1 with "no database at ..." (intended) |
 | `npm run dev` smoke | relay `/healthz` returned `{"ok":true,"rooms":0}`; Vite served `/doc/demo` (200, has `#root` and a module script); a real WebSocket `join` returned `sync,ack` both directly (`:3001/ws`) and through the Vite proxy (`:5173/ws`) |
 
-Not verified: a browser was not driven (no screenshot, no by-eye check of the cursor overlay), the CI workflow has never run on GitHub (Linux
-runner, `npm ci` with `ignore-scripts`; the Linux prebuilt binary and esbuild without its install script are untested here), and nothing was run on
-macOS or Linux.
+Not verified: a browser was not driven (no screenshot, no by-eye check of the cursor overlay) and the GitHub Actions workflow has never run. Linux was tested afterwards, see below.
 
 ### README claims that could not be verified (and what was done)
 
@@ -642,3 +640,38 @@ macOS or Linux.
 - `npm test`: **606 passed, 0 failed, 23 files** (per-file counts match the README table; vitest-reported 48.8 s, 64 to 82 s wall including `npx` start-up).
 - `npm run typecheck`: 0 errors in 4 workspaces. No `MUTANT` markers, no stray files, no node processes left running.
 - Sim 100 runs (seed 1, 30,000 steps): memory 20.2 s and 24.6 s, SQLite 33.8 s and 38.6 s. Chaos 5 runs: 21.8 s and 22.1 s. All passed.
+### Why `ignore-scripts=true` (better-sqlite3 binary acquisition, investigated after v1.0.0 was first tagged)
+
+**How the package gets its binary** (read from the installed 13.2.0 tarball, not from memory): `package.json` has no `install` script and no `prebuild-install`
+dependency (only `node-addon-api`). The tarball bundles `prebuilds/{darwin,linux,linuxmusl,win32}-{x64,arm64}.node`; I read the executable headers of all
+eight and each matches its filename (Mach-O arm64/x86_64, ELF aarch64/x86-64, PE arm64/x64). At runtime `lib/binding.js` loads `build/Release/better_sqlite3.node`
+if one was compiled, otherwise `prebuilds/<platform>-<arch>.node` (musl detected from `/proc/self/maps`). So a compiler is never required to *run* it.
+
+**Why `npm ci` still invoked node-gyp:** the package sets `gypfile: false` (the registry metadata for 13.2.0 confirms it) to tell npm not to run the implicit
+`node-gyp rebuild` for packages that have a `binding.gyp`. A lockfile entry does not store that field, so installing from the lockfile makes npm fall back to
+"has `binding.gyp` => run `node-gyp rebuild`". I confirmed by hand-adding `gypfile: false` to the lock entry (install then works with no `.npmrc`) and that
+npm drops the field again the next time it rewrites the lockfile, so that is not a durable fix. `binding.gyp` itself skips compilation when a prebuild exists, but
+node-gyp must still find Python and a C++ toolchain to *configure*, and that is the step that failed.
+
+**Linux results** (Docker Desktop, Node 22.24, `git clone` of the committed tree):
+
+| Image | `.npmrc` | Result |
+|---|---|---|
+| `node:22-bookworm` amd64 (has gcc, g++, make, python3) | removed | `npm ci` OK. node-gyp ran and **compiled nothing** (`build/Release` held only `.deps` and `obj.target`, no `.node`); the prebuilt binary was used |
+| `node:22-slim` amd64 (no compiler) | removed | **`npm ci` FAILED**: `gyp ERR! find Python` |
+| `node:22-slim` amd64 | present | `npm install` OK, 0 gyp output, binary loads |
+| `node:22-slim` arm64 (QEMU emulation) | present | `npm install` OK, 0 gyp output, binary loads. Install and load only, tests not run |
+| `node:22-bookworm` amd64 | present | `npm ci` OK; **606 tests pass, 23 files**; typecheck 0 errors; `sim` (5 runs) and `sim:chaos` (2 runs) pass |
+| `node:22-alpine` amd64 (musl) | present | `npm install` OK; loader selected `linuxmusl-x64.node`; **606 tests pass** |
+
+So without the workaround Linux works only where a toolchain happens to be installed; with it, Linux installs everywhere tested. The workaround is kept.
+
+**Side effects found while testing:**
+
+- `npm install` on Alpine rewrote `package-lock.json`, but only line endings (my copy came from a Windows checkout, CRLF), plus dropping `libc` hints and adding two fields. Not
+  investigated further and not committed. A `"license": "MIT"` line missing from the root lock entry (left over from M7.3) was committed separately.
+- A claim I had written was **wrong**: `npm rebuild better-sqlite3 --ignore-scripts=false` does not compile it; it runs the same no-op gyp step and exits 0. What does compile
+  (verified on bookworm: produces `build/Release/better_sqlite3.node`, 2.2 MB) is `cd node_modules/better-sqlite3 && npm run build-release`. README and `.npmrc` corrected.
+- A final "does a compile happen after an `npm ci` with `.npmrc`" check I attempted was invalid (shell quoting error), and I discarded it. It is not part of the evidence above.
+
+**Not tested:** macOS (Intel and Apple silicon), Windows arm64, Linux arm64 beyond install and load, the GitHub Actions workflow itself, any Node version other than 22.
