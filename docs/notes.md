@@ -222,7 +222,7 @@ sanitizing (2), trusting `beforeinput` without verification (17).
    caret anchors to, the promise must be renewed.
 2. **Escape in the name box renamed you.** `Escape` called `blur()`, `onBlur` ran `commit()` synchronously with the STALE draft
    (state updates are not applied yet) and sent the half-typed name. Found by the new DOM test. Fix: a `cancelled` ref makes that blur a cancel.
-3. **Test bug:** `'xÃ©ðŸ˜€'[i]` indexes UTF-16 units and produced a lone surrogate; use an array of code points.
+3. **Test bug:** `'xÃƒÂ©Ã°Å¸Ëœâ‚¬'[i]` indexes UTF-16 units and produced a lone surrogate; use an array of code points.
 4. **Test-time reasoning bug:** `ManualTimers.advance(10_000)` itself fires the pending reconnect timer, so a following
    `fireTimeout()` threw "no pending timeout". A "pong inside the window" test had a vacuous assertion; rewritten to assert
    ping -> pong inside window -> still online and not closed.
@@ -282,7 +282,7 @@ Overlay alignment, per remote peer (use a second tab typing into the same doc):
 4. **Blank lines / trailing newline:** a caret after a final `\n` sits on the new empty line, not one line up.
 5. **Labels near edges:** at the first line the label flips BELOW the caret; near the right edge it grows leftwards; it fades out
    after a moment and re-appears when the peer moves.
-6. **Emoji:** a caret after `ðŸ˜€` or a ZWJ family emoji sits after the whole glyph, not inside it.
+6. **Emoji:** a caret after `Ã°Å¸Ëœâ‚¬` or a ZWJ family emoji sits after the whole glyph, not inside it.
 7. **Zoom 150%/200%:** carets stay on the right line (labels may be a few px off: known).
 
 ## M5: SQLite persistence, snapshots, compaction
@@ -603,7 +603,7 @@ each is a **semver-major** jump (vitest 2 -> 5, vite 5 -> 8), which M7 does not 
 | `vitest` 2.1.9 (direct, dev) | critical | no | no (needs vitest 5) | The advisories concern the Vitest **UI server** and `vi.mock` redirects. The repo uses neither: no `vi.mock`/`vi.doMock`, no `@vitest/ui`, tests run via `vitest run` only | not fixed, documented |
 | `@vitest/mocker`, `vite-node` (via vitest) | moderate | no | no | same as above | not fixed |
 | `tinypool` (via vitest) | critical | no | no | prototype-pollution gadget through worker *options*; options are fixed in `vitest.config.ts`, not attacker-controlled | not fixed |
-| `vite` 5.4.21 (direct, client dev) | high | no (dev server only, not in the built bundle) | no (needs vite 8) | The advisories are about the **dev server** (path traversal / fs.deny bypass / cross-origin requests). **This one is reachable if you run `npm run dev` on an untrusted network**: `vite.config.ts` sets `host: true` so a second device can open the demo. Run it on a trusted network, or set `host: false` | not fixed, documented |
+| `vite` 5.4.21 (direct, client dev) | high | no (dev server only, not in the built bundle) | no (needs vite 8) | The advisories are about the **dev server** (path traversal / fs.deny bypass / cross-origin requests). **This was reachable in v1.0.0 as first tagged**: `vite.config.ts` had `host: true`, so anyone on the same network could reach the dev server. Fixed afterwards: it now binds `127.0.0.1` unless `DEV_HOST` is set (opt-in, `DEV_HOST=true` for all interfaces). Still not patched itself (needs vite 8), so keep `DEV_HOST` off on untrusted networks | not fixed, documented |
 | `esbuild` <=0.24.2 (via vite) | moderate | no | no | dev server accepts cross-origin requests; same exposure as vite | not fixed |
 
 Nothing was auto-fixed, so no re-run was needed for audit changes. Upgrading vitest/vite is listed under future work.

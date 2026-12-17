@@ -32,7 +32,7 @@ nvm use            # Node 22 is pinned in .nvmrc (engines: >=22 <23)
 npm install && npm run dev
 ```
 
-Then open two tabs on <http://localhost:5173/doc/demo>. You should see:
+Then open two tabs on <http://localhost:5173/doc/demo> (<http://127.0.0.1:5173/doc/demo> works too). The Vite dev server listens on **127.0.0.1 only**, so it is not reachable from other machines. To open the demo from a phone or a second computer, opt in with `DEV_HOST=true npm run dev` (PowerShell: `$env:DEV_HOST='true'; npm run dev`), or `DEV_HOST=<address>` for one interface. That exposes Vite's dev server, which has open advisories (section 10), so do it only on a network you trust. Note the relay itself (port 3001) still binds `0.0.0.0` by default; set `HOST=127.0.0.1` to restrict it, though the browser only talks to it through the Vite proxy. You should see:
 
 - live sync between the tabs, and each tab's name and colour in the online list;
 - the other tab's caret and selection with a name label;
@@ -63,7 +63,7 @@ Server environment variables (read in [`apps/server/src/main.ts`](apps/server/sr
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `3001` | relay HTTP/WebSocket port |
-| `HOST` | `0.0.0.0` | bind address |
+| `HOST` | `0.0.0.0` | relay bind address (the Vite dev server has its own, `DEV_HOST`, default `127.0.0.1`) |
 | `DB_PATH` | `<repo>/data/docs.db` | SQLite file |
 | `SNAPSHOT_EVERY_OPS` | `1000` | stored ops between snapshots. Use a small value such as `10` to watch compaction: PowerShell `$env:SNAPSHOT_EVERY_OPS='10'; npm run dev` |
 
@@ -513,7 +513,7 @@ Also found along the way, and worth knowing: a latent frame-size bug (a long off
 ## 10. Known limitations
 
 - **Tombstone growth, and why GC needs causal stability.** Deleted elements are never removed, so memory, snapshots and replay cost grow with every character ever typed, not with the visible text. A tombstone can only be dropped when every replica has seen the delete **and** no concurrent or offline operation can still reference it as an origin or a cursor anchor. That needs to know every replica's state vector, and offline clients with no membership list make "every replica" unbounded. So GC is deliberately not done. A snapshot of 50,000 elements is about 5.2 MiB of JSON (see the table below).
-- **RGA interleaving on repeated insertion at the same index.** Forward typing keeps two concurrent runs contiguous (`AÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ABÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦B`), also under random delivery order. But two users who each repeatedly insert at the *same index* (typing backwards, or always at position 0) create siblings of one origin, and with lock-step clocks their runs interleave character by character (`BABAÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦`). The result converges and loses nothing; it may just read oddly. This is a known RGA limitation (Fugue and FugueMax address it). Both behaviours are pinned: [`convergence.property.test.ts`](packages/crdt/test/convergence.property.test.ts#L326) (forward typing) and [line 351](packages/crdt/test/convergence.property.test.ts#L351) (repeated insertion at one index, asserting `'BA'.repeat(40)`).
+- **RGA interleaving on repeated insertion at the same index.** Forward typing keeps two concurrent runs contiguous (`AÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ABÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦B`), also under random delivery order. But two users who each repeatedly insert at the *same index* (typing backwards, or always at position 0) create siblings of one origin, and with lock-step clocks their runs interleave character by character (`BABAÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦`). The result converges and loses nothing; it may just read oddly. This is a known RGA limitation (Fugue and FugueMax address it). Both behaviours are pinned: [`convergence.property.test.ts`](packages/crdt/test/convergence.property.test.ts#L326) (forward typing) and [line 351](packages/crdt/test/convergence.property.test.ts#L351) (repeated insertion at one index, asserting `'BA'.repeat(40)`).
 - **O(n) element and anchor lookups.** `Doc` keeps elements in an array. Finding an element's index, inserting (`indexOf` plus `splice`), and resolving a cursor anchor are linear in the number of elements, tombstones included, and presence resolution repeats it per peer per document change. Fine at demo scale. A balanced tree or skip list, or an id-to-index map, is the fix.
 - **`Doc.fromSnapshot` at 50k elements.** Measured on the final code (Node 22.24, Windows, 20% tombstones, three runs):
 
@@ -530,7 +530,7 @@ Also found along the way, and worth knowing: a latent frame-size bug (a long off
 - **Plain text only, no auth.** No formatting, comments, permissions or accounts. Anyone with the URL can edit, anyone can claim any display name, and a client that learns another's site id can supersede it.
 - **Not grapheme-aware.** One element is one Unicode code point. A ZWJ emoji or a flag is several elements, so a concurrent edit or remote delete can split a grapheme cluster.
 - **Node 24 on Windows.** On Node 24.15 with vitest 2.1.9 the WebSocket suite intermittently died with `Worker exited unexpectedly` (exit `0xC0000409`, a native fast-fail, no JS error) in roughly 5 to 15% of runs, while 53 runs on Node 22 had none. It is strongly correlated with Node 24, not proven to be a Node bug, and no retry was added because that would hide real failures. The repo pins `engines: ">=22 <23"` and `.nvmrc` to 22. The evidence is in [`docs/notes.md`](docs/notes.md#test-environment-finding-honest-note). A failure with an assertion message is real; a bare worker crash on Node 24 is this issue.
-- **Dev tooling advisories.** `npm audit` reports 6 findings, all in the dev toolchain (vitest, vite, esbuild); `npm audit --omit=dev` reports none. They need semver-major upgrades and were not taken. See [`docs/notes.md`](docs/notes.md#npm-audit-triage-run-on-the-final-lockfile---force-never-used). Note that `vite.config.ts` sets `host: true` so a second device can open the demo; run `npm run dev` on a trusted network.
+- **Dev tooling advisories.** `npm audit` reports 6 findings, all in the dev toolchain (vitest, vite, esbuild); `npm audit --omit=dev` reports none. They need semver-major upgrades and were not taken. See [`docs/notes.md`](docs/notes.md#npm-audit-triage-run-on-the-final-lockfile---force-never-used). The Vite dev server now binds `127.0.0.1` by default, so these advisories are not reachable from other machines unless you opt in with `DEV_HOST=true` (section 1). The relay, which has no such advisories, still binds `0.0.0.0` by default.
 
 ---
 
