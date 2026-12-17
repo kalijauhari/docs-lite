@@ -637,3 +637,8 @@ macOS or Linux.
 | `Doc.fromSnapshot` at 50k | re-measured: 895 to 1,046 ms (3 runs), M5 said 631 ms; both reported |
 | Power-loss durability | rests on SQLite's documented WAL+FULL behaviour; no test can show it (SIGKILL only proves process crash) |
 | Linux / macOS install and CI | not run |
+### Final verification before v1.0.0 (Node 22.24, Windows)
+
+- `npm test`: **606 passed, 0 failed, 23 files** (per-file counts match the README table; vitest-reported 48.8 s, 64 to 82 s wall including `npx` start-up).
+- `npm run typecheck`: 0 errors in 4 workspaces. No `MUTANT` markers, no stray files, no node processes left running.
+- Sim 100 runs (seed 1, 30,000 steps): memory 20.2 s and 24.6 s, SQLite 33.8 s and 38.6 s. Chaos 5 runs: 21.8 s and 22.1 s. All passed.
