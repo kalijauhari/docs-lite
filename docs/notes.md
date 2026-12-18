@@ -675,3 +675,23 @@ So without the workaround Linux works only where a toolchain happens to be insta
 - A final "does a compile happen after an `npm ci` with `.npmrc`" check I attempted was invalid (shell quoting error), and I discarded it. It is not part of the evidence above.
 
 **Not tested:** macOS (Intel and Apple silicon), Windows arm64, Linux arm64 beyond install and load, the GitHub Actions workflow itself, any Node version other than 22.
+
+
+## Post-v1.0.0 bug: caret jumped back after every keystroke (found by hand in Chrome)
+
+**Symptom.** With the document open (status online, 0 unsynced, 2 peers), after each typed character the caret returned to where typing began; End then typing did the same. All 606 tests passed.
+
+**Reproduction.** Real Chrome was not available to me, so this was reproduced in jsdom with the real `useCollab` + `<Editor>` and a fake socket. Before the fix, 6 of the 7 new jsdom tests failed with the caret at `[0, 0]` instead of `[n, n]`; the one that passed types into an **empty** document with no remote change. The 1-peer case reproduces as soon as the document arrives non-empty from the server, because that `sync` is a remote mutation. So the trigger is "any remote change has happened", not "two tabs", and not the presence re-announce path (that only sends a presence message and writes nothing to the textarea; checked by reading `remoteMutation` / `setCursor`).
+
+**Checks asked for.**
+- (a) Local selection anchor after each local edit: `applyLocal` always calls `collab.setCursor(...)`, so the *announced* anchor was right. The *view* `selection` was the stale part.
+- (b) The layout effect did rewrite the selection unconditionally when `view.selection` was non-null, with no comparison to the DOM.
+- (c) The M4 re-announce does not touch the textarea.
+
+**Root cause.** `publish()` puts a `selection` in the view state meaning "restore the caret here once". `applyLocal`'s normal path set `{...state, text}` and kept that old `selection`. A local edit notifies the client, `useCollab` re-renders `<Editor>`, `view.text` has changed, so the layout effect re-ran and applied the old selection over the caret the browser had just placed.
+
+**Fix.** `applyLocal` sets `selection: null` on the normal path (`controller.ts`). `Editor.tsx` calls `setSelectionRange` only when the DOM selection differs from `view.selection`. Reverting only the controller line: all 13 new tests fail. Reverting only the Editor guard: all pass. So the controller line is the fix and the guard is defence in depth.
+
+**Why the old tests missed it.** `SimTextarea` re-applied the view only on controller notifications; local edits notify the client, not the controller, so the layout-effect re-run never happened there. `editor.dom` typed single bursts and never had a non-null `view.selection` before typing. The fuzz compared text and cursors but not the caret after each keystroke. `SimTextarea` now also listens to the client and gates on `(rev, text, selection)` like React's dependency list, and has an `end()` helper.
+
+**Not tested.** A real browser. jsdom's `setSelectionRange` and focus model are a close but not identical model of Chrome.

@@ -443,9 +443,9 @@ All counts below are from a run on the final code, on **Node 22.24 (Windows)**, 
 | 22 | [`client/test/reconnect.test.ts`](apps/client/test/reconnect.test.ts) | reconnect checklist over a manual network |
 | 29 | [`client/test/sim.deterministic.test.ts`](apps/client/test/sim.deterministic.test.ts) | fixed-seed simulations, determinism, shrinker, CLI |
 | 4 | [`client/test/chaos.test.ts`](apps/client/test/chaos.test.ts) | real WebSockets through a faulty TCP proxy |
-| **606** | 23 files | |
+| **620** | 23 files | |
 
-Those rows add up to 606. There are no sleeps in the tests: waits are event-driven, and time-dependent code takes an injected clock (`ManualScheduler`, `ManualTimers`, a virtual clock in the simulation).
+Those rows add up to 620. There are no sleeps in the tests: waits are event-driven, and time-dependent code takes an injected clock (`ManualScheduler`, `ManualTimers`, a virtual clock in the simulation).
 
 **Unit tests** pin the exact behaviour (tie-breaks, buffering, tombstones, anchors).
 
@@ -491,7 +491,7 @@ Those are 200 simulated runs and 5 chaos runs. Over the whole project more were 
 
 ## 9. Bugs the tests found
 
-Four stories, each with what failed, the cause, the fix and the test that now pins it. The long forms are in [`docs/notes.md`](docs/notes.md).
+Five stories, each with what failed, the cause, the fix and the test that now pins it. The long forms are in [`docs/notes.md`](docs/notes.md).
 
 **1. Site ids named like `Object.prototype` members.** State vectors are plain objects, and the code reads them as `sv[site] ?? 0`. A client that picks the site id `constructor` or `__proto__` would read an *inherited* value (a function, or the prototype) instead of `undefined`, which corrupts seq checks. Site ids come from untrusted clients, so this is reachable over the wire. Fix: `isUsableSiteId` rejects empty ids and `Object.prototype` member names in the CRDT, and the protocol validators reject them at the edge, including inside state vectors and cursor anchors. Pinned by [`doc.test.ts`](packages/crdt/test/doc.test.ts#L38), [`validate.test.ts`](packages/protocol/test/validate.test.ts#L35), [`validateSnapshot.test.ts`](packages/protocol/test/validateSnapshot.test.ts#L61) and [`relay.integration.test.ts`](apps/server/test/relay.integration.test.ts#L262). *Honest note:* my notes record this as a hazard identified and designed against, not as a failing test I then fixed, so I am not claiming a test discovered it.
 
@@ -505,6 +505,12 @@ Four stories, each with what failed, the cause, the fix and the test that now pi
 - *Fix:* every connection gets a monotonic accept id, and a `join` from a connection **older** than the one holding the site is refused instead of displacing it ([`server.ts`](apps/server/src/server.ts#L321)). A genuinely newer connection (a second tab) still takes over.
 - *Tests:* [`reconnect.test.ts`](apps/client/test/reconnect.test.ts#L384) ("REGRESSION (sim seed 59)", fails without the fix, checked with `git stash`), a test that a newer connection still takes over, and seed 59 pinned in [`sim.deterministic.test.ts`](apps/client/test/sim.deterministic.test.ts#L29).
 - *Why nothing else caught it:* it needs the relay's view of join order across two connections of one client. Client-only fakes cannot produce that, and the real-WebSocket tests never abandon a connection with a join in flight.
+
+**5. The caret jumped back after every keystroke (found by hand, in Chrome, not by a test).** After any remote change, typing moved the caret back to where it had been before the keystroke; End then typing did the same.
+- *Cause:* `EditorController.publish()` stores a `selection` in the view as a one-shot instruction ("restore the caret here after a remote change"). The local-edit path then updated `text` but kept that old `selection`. Every local edit also notifies the client, which re-renders `<Editor>`, and the layout effect re-applied the stale `selection` over the caret the browser had just placed. Receiving a non-empty document from the server is itself a remote change (the `sync`), so a single tab was enough to trigger it. In the jsdom test, typing into an empty document with no remote change passes even without the fix.
+- *Fix:* `applyLocal` clears `selection` on the normal path, and the layout effect writes the selection only when it differs from the DOM's. Reverting only the controller change leaves all 13 new tests failing; reverting only the Editor guard leaves them passing. So the stale selection is the cause, and the guard is defence in depth.
+- *Tests:* 7 in [`controller.test.ts`](apps/client/test/controller.test.ts) and 6 in [`editor.dom.test.ts`](apps/client/test/editor.dom.test.ts) fail without the fix (checked with `git stash`); they assert `selectionStart`/`selectionEnd` after every keystroke.
+- *Why nothing caught it:* `SimTextarea` applied the view only when the controller notified, and a local edit does not notify the controller, so the layout-effect re-run never happened in the simulation. The jsdom tests typed one burst, or never had a remote change first. The fuzz compared text and cursors, never the caret after each keystroke. `SimTextarea` now models the effect, gated on the same deps as React.
 
 Also found along the way, and worth knowing: a latent frame-size bug (a long offline session could not sync because 5000 ops with a 64-character site id exceed the 1 MiB frame limit; the client now splits frames by bytes) and a hole in the simulation's own network model (seed 143, not a product bug). Both are in the notes.
 
