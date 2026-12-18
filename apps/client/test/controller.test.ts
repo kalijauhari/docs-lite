@@ -238,3 +238,95 @@ describe('remote changes and caret preservation', () => {
     expect(ta.value).toBe('Rab!');
   });
 });
+
+/**
+ * REGRESSION: the caret jumped back after every keystroke once any remote change had been applied.
+ * SimTextarea now re-runs its "layout effect" on every client notification (local edits included), gated on
+ * the same deps as React, so a stale `view.selection` is re-applied exactly like in the browser.
+ */
+describe('caret while typing, after a remote change (regression)', () => {
+  /** An editor whose document was loaded from a remote author, with the textarea showing it. */
+  function loaded(text: string) {
+    const e = editor();
+    e.receive(e.remote.insertText(0, text));
+    return e;
+  }
+  const caret = (ta: SimTextarea): [number, number] => [ta.sel.start, ta.sel.end];
+
+  /** Type one character at a time, asserting the caret after EVERY keystroke. */
+  function typeSeq(ta: SimTextarea, s: string, from: number): void {
+    let n = 0;
+    for (const ch of s) {
+      ta.type(ch);
+      n += ch.length;
+      expect(caret(ta)).toEqual([from + n, from + n]);
+    }
+  }
+
+  it('several characters in a row at the end', () => {
+    const { ta, client } = loaded('abc');
+    ta.end();
+    typeSeq(ta, 'xyz', 3);
+    expect(client.doc.text()).toBe('abcxyz');
+  });
+
+  it('several characters in the middle', () => {
+    const { ta, client } = loaded('abcdef');
+    ta.select(3);
+    typeSeq(ta, '123', 3);
+    expect(client.doc.text()).toBe('abc123def');
+  });
+
+  it('End, then typing', () => {
+    const { ta, client } = loaded('abcdef');
+    ta.select(2);
+    typeSeq(ta, '1', 2);
+    ta.end();
+    typeSeq(ta, 'XYZ', 7);
+    expect(client.doc.text()).toBe('ab1cdefXYZ');
+  });
+
+  it('a remote insert before the caret shifts it; later typing is not rewound', () => {
+    const { ta, client, receive, remote } = loaded('abcdef');
+    ta.select(3);
+    typeSeq(ta, '1', 3);
+    receive(remote.insertText(0, 'RR'));
+    expect(caret(ta)).toEqual([6, 6]);
+    typeSeq(ta, '234', 6);
+    expect(client.doc.text()).toBe('RRabc1234def');
+  });
+
+  it('a remote insert after the caret leaves it; later typing is not rewound', () => {
+    const { ta, client, receive, remote } = loaded('abcdef');
+    ta.select(3);
+    typeSeq(ta, '1', 3);
+    receive(remote.insertText(6, '!'));
+    expect(caret(ta)).toEqual([4, 4]);
+    typeSeq(ta, '234', 4);
+    expect(client.doc.text()).toBe('abc1234def!');
+  });
+
+  it('a remote edit between keystrokes never pulls the caret back to an older position', () => {
+    const { ta, receive, remote } = loaded('abc');
+    ta.end();
+    typeSeq(ta, 'xy', 3);
+    receive(remote.insertText(0, 'R'));
+    expect(caret(ta)).toEqual([6, 6]);
+    ta.type('z');
+    expect(caret(ta)).toEqual([7, 7]);
+    receive(remote.insertText(0, 'S'));
+    ta.type('w');
+    expect(caret(ta)).toEqual([9, 9]);
+    expect(ta.value).toBe('SRabcxyzw');
+  });
+
+  it('a local edit leaves no stale selection behind in the view', () => {
+    const { ta, ctrl, receive, remote } = loaded('abc');
+    receive(remote.insertText(0, 'R')); // publishes a selection
+    expect(ctrl.getState().selection).not.toBeNull();
+    ta.end();
+    ta.type('x');
+    expect(ctrl.getState().selection).toBeNull();
+    expect(ctrl.getState().text).toBe('Rabcx');
+  });
+});

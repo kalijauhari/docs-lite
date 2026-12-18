@@ -264,6 +264,123 @@ describe('useCollab', () => {
   });
 });
 
+/**
+ * REGRESSION: "after each typed character the caret jumps back to where typing started".
+ * These mount the app's real wiring (useCollab -> <Editor>, which re-renders on EVERY client change, local
+ * or remote) and type several characters in a row. Earlier tests typed one burst, or never had a
+ * non-null `view.selection` (set by any remote mutation, including the initial sync of a non-empty doc).
+ */
+describe('caret while typing (real useCollab + <Editor> layout effect)', () => {
+  function Probe({ onValue, sf }: { onValue: (c: Collab) => void; sf: ReturnType<typeof socketFactory> }): ReturnType<typeof createElement> {
+    const collab = useCollab({ docId: 'caret', name: 'A', url: 'ws://t/ws', createSocket: sf.create });
+    onValue(collab);
+    return createElement(Editor, { controller: collab.controller, view: collab.view });
+  }
+
+  /** Mount, connect, and let the server's `sync` deliver `initial` (authored by a remote site). */
+  async function open(initial: string) {
+    const sf = socketFactory();
+    let latest: Collab | null = null;
+    mount(createElement(Probe, { onValue: (c: Collab) => (latest = c), sf }));
+    await act(async () => void (await Promise.resolve()));
+    const remote = new Doc('R');
+    const ops = initial ? remote.insertText(0, initial) : [];
+    act(() => {
+      sf.last().accept();
+      sf.last().deliver({ type: 'sync', ops, stateVector: remote.stateVector() });
+      sf.last().deliver({ type: 'ack', site: latest!.client.site, seq: 0 });
+    });
+    const remoteInsert = (index: number, text: string): void =>
+      act(() => sf.last().deliver({ type: 'op', from: 'R', ops: remote.insertText(index, text) }));
+    return { collab: () => latest!, remote, remoteInsert };
+  }
+
+  const caretAt = (n: number): void => expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([n, n]);
+
+  /** Type `s` one character at a time, asserting the caret after EVERY keystroke. */
+  function typeSeq(s: string, startCaret: number): void {
+    const value = textarea().value;
+    let i = 0;
+    for (const ch of s) {
+      typeInto(textarea(), ch);
+      i += ch.length;
+      caretAt(startCaret + i);
+      expect(textarea().value).toBe(value.slice(0, startCaret) + s.slice(0, i) + value.slice(startCaret));
+    }
+  }
+
+  it('1 peer, empty document: several characters in a row', async () => {
+    await open('');
+    textarea().focus();
+    typeSeq('hello', 0);
+  });
+
+  it('1 peer, document loaded from the server: several characters at the end', async () => {
+    const { collab } = await open('abc');
+    textarea().focus();
+    textarea().setSelectionRange(3, 3);
+    typeSeq('xyz', 3);
+    expect(collab().client.doc.text()).toBe('abcxyz');
+  });
+
+  it('typing in the middle keeps the caret after each character', async () => {
+    const { collab } = await open('abcdef');
+    textarea().focus();
+    textarea().setSelectionRange(3, 3);
+    typeSeq('123', 3);
+    expect(collab().client.doc.text()).toBe('abc123def');
+  });
+
+  it('End, then typing, appends at the end', async () => {
+    const { collab } = await open('abcdef');
+    textarea().focus();
+    textarea().setSelectionRange(2, 2);
+    typeSeq('1', 2);
+    textarea().setSelectionRange(textarea().value.length, textarea().value.length); // End
+    const len = textarea().value.length;
+    typeSeq('XYZ', len);
+    expect(collab().client.doc.text()).toBe('ab1cdefXYZ');
+  });
+
+  it('2 peers: a remote insert BEFORE the caret shifts it, and later typing is not rewound', async () => {
+    const { collab, remoteInsert } = await open('abcdef');
+    textarea().focus();
+    textarea().setSelectionRange(3, 3);
+    typeSeq('1', 3); // abc1def, caret 4
+    remoteInsert(0, 'RR'); // RRabc1def: the caret follows its element
+    caretAt(6);
+    typeSeq('234', 6);
+    expect(collab().client.doc.text()).toBe('RRabc1234def');
+  });
+
+  it('2 peers: a remote insert AFTER the caret leaves it, and later typing is not rewound', async () => {
+    const { collab, remoteInsert } = await open('abcdef');
+    textarea().focus();
+    textarea().setSelectionRange(3, 3);
+    typeSeq('1', 3); // abc1def, caret 4
+    remoteInsert(6, '!'); // the remote replica never saw "1": its end of text is 6 -> abc1def!
+    caretAt(4);
+    typeSeq('234', 4);
+    expect(collab().client.doc.text()).toBe('abc1234def!');
+  });
+
+  it('2 peers: a remote edit between two keystrokes does not pull the caret back to an older position', async () => {
+    const { remoteInsert } = await open('abc');
+    textarea().focus();
+    textarea().setSelectionRange(3, 3);
+    typeSeq('xy', 3); // abcxy, caret 5
+    remoteInsert(0, 'R');
+    caretAt(6);
+    typeInto(textarea(), 'z');
+    caretAt(7);
+    remoteInsert(0, 'S');
+    caretAt(8);
+    typeInto(textarea(), 'w');
+    caretAt(9);
+    expect(textarea().value).toBe('SRabcxyzw');
+  });
+});
+
 describe('routing', () => {
   it('parses /doc/:id and rejects everything else', () => {
     expect(parseDocPath('/doc/abc-123_X')).toBe('abc-123_X');

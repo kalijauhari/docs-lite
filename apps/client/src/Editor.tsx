@@ -75,13 +75,16 @@ export function Editor({
   }, [controller]);
 
   // Push document changes into the DOM before paint, then restore the caret/selection that followed
-  // its element anchors. Only writes when the value really differs, so ordinary typing is untouched.
+  // its element anchors. Writes ONLY what differs from the DOM, so ordinary typing is untouched: the
+  // browser already owns the caret after a keystroke, and rewriting it (even to the same place) is wrong
+  // whenever `view.selection` is stale.
   useLayoutEffect(() => {
     const el = ref.current!;
-    if (el.value !== view.text) el.value = view.text;
+    if (el.value !== view.text) el.value = view.text; // setting .value moves the caret to the end
     const sel = view.selection;
-    if (sel && document.activeElement === el) el.setSelectionRange(sel.start, sel.end, sel.direction);
-    else if (sel) el.setSelectionRange(sel.start, sel.end, sel.direction); // keep it for when focus returns
+    if (sel && (el.selectionStart !== sel.start || el.selectionEnd !== sel.end)) {
+      el.setSelectionRange(sel.start, sel.end, sel.direction); // also when unfocused: kept for when focus returns
+    }
   }, [view.rev, view.text, view.selection]);
 
   return (

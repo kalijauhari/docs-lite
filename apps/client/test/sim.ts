@@ -15,15 +15,24 @@ export class SimTextarea {
   sel: Selection = { start: 0, end: 0, direction: 'none' };
   /** How many times the controller asked us to cancel an event. */
   cancelled = 0;
+  /** The deps React compares before re-running the layout effect (see Editor.tsx). */
+  private applied: { rev: number; text: string; selection: Selection | null } | null = null;
 
   constructor(readonly ctrl: EditorController) {
     ctrl.attachView({ readSelection: () => ({ ...this.sel }) });
     ctrl.subscribe(() => this.applyView());
+    // In the app, a LOCAL edit does not notify the controller, but it does notify the client, which makes
+    // useCollab re-render <Editor>. React then re-runs the layout effect if (rev, text, selection) changed.
+    // Modelling that render is what exposes a stale `selection` being re-applied after a keystroke.
+    ctrl.collab.subscribe(() => this.applyView());
   }
 
-  /** What EditorView/useLayoutEffect does. */
+  /** What <Editor>'s useLayoutEffect does, gated on its deps exactly like React gates it. */
   private applyView(): void {
     const v = this.ctrl.getState();
+    const prev = this.applied;
+    this.applied = { rev: v.rev, text: v.text, selection: v.selection };
+    if (prev && prev.rev === v.rev && prev.text === v.text && prev.selection === v.selection) return;
     if (this.value !== v.text) {
       this.value = v.text;
       this.sel = { start: v.text.length, end: v.text.length, direction: 'none' }; // setting .value moves the caret to the end
@@ -33,6 +42,11 @@ export class SimTextarea {
 
   select(start: number, end = start, direction: Selection['direction'] = 'none'): void {
     this.sel = { start: Math.min(start, end), end: Math.max(start, end), direction };
+  }
+
+  /** The End key: collapse the caret to the end of the text. */
+  end(): void {
+    this.select(this.value.length);
   }
 
   /** Select by code-point indexes. */

@@ -148,7 +148,10 @@ export class EditorController {
       caret = this.mapSelectionToDoc(value, selection, text);
       this.publish(caret);
     } else {
-      this.state = { ...this.state, text };
+      // The DOM already holds `text` and the browser already placed the caret. Drop any selection an earlier
+      // remote mutation left in the view: it is a one-shot instruction ("restore this once"), and keeping it
+      // would make the next layout-effect run rewind the caret to where it was BEFORE this keystroke.
+      this.state = { ...this.state, text, selection: null };
     }
     this.collab.localOps(ops); // queue for the network (never blocks)
     // The caret after the user's OWN edit: sent behind the op frame (urgent), anchored on the element the
