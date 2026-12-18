@@ -277,7 +277,7 @@ SQLite store) should strengthen it by also asserting row counts.
 Overlay alignment, per remote peer (use a second tab typing into the same doc):
 
 1. **Scroll:** paste ~200 lines, scroll the textarea; the remote caret/selection stays glued to the same characters.
-2. **Resize:** drag the textarea corner (`resize: both`) and resize the window; carets re-wrap with the text, no drift.
+2. **Resize:** resize the browser window (the textarea no longer has a drag handle since the UI polish pass: `resize: none`); carets re-wrap with the text, no drift.
 3. **Wrapped lines:** a selection spanning a wrapped paragraph draws one rect per visual line, none over the gaps.
 4. **Blank lines / trailing newline:** a caret after a final `\n` sits on the new empty line, not one line up.
 5. **Labels near edges:** at the first line the label flips BELOW the caret; near the right edge it grows leftwards; it fades out
@@ -695,3 +695,42 @@ So without the workaround Linux works only where a toolchain happens to be insta
 **Why the old tests missed it.** `SimTextarea` re-applied the view only on controller notifications; local edits notify the client, not the controller, so the layout-effect re-run never happened there. `editor.dom` typed single bursts and never had a non-null `view.selection` before typing. The fuzz compared text and cursors but not the caret after each keystroke. `SimTextarea` now also listens to the client and gates on `(rev, text, selection)` like React's dependency list, and has an `end()` helper.
 
 **Not tested.** A real browser. jsdom's `setSelectionRange` and focus model are a close but not identical model of Chrome.
+
+## UI polish pass (CSS and layout only)
+
+**Scope.** `styles.css`, `App.tsx` (markup), `OnlineList.tsx` (avatars, hint), new `CopyLink.tsx`. Not touched, checked with `git diff` against HEAD: `Editor.tsx`, `RemoteCursors.tsx`, `controller.ts`, `collab.ts`, `binding.ts`, `presence.ts`, `useCollab.ts`, `packages/*`, `apps/server`.
+
+**Overlay-sensitive CSS choices.** `RemoteCursors` copies font, line-height, padding and border widths from the textarea's computed style into the mirror, so changing those on `.editor` is safe by construction; what it cannot follow is anything outside the copied list. So: `.editor` keeps `box-sizing: border-box`, no `letter-spacing` / `word-spacing` surprises (both are copied anyway), `white-space` is the textarea default (`pre-wrap`), and I removed `resize: both` (now `resize: none`) so the box can only change size through layout, which the ResizeObserver sees. The font changed from monospace 15px/1.6 to a proportional 16px/1.7, and padding from 16px to 28px 32px, so the mirror must match in the browser: **this is the part only a human can verify** (checklist below).
+
+**Contrast, measured** with the WCAG relative-luminance formula (script run once, not committed): text on paper 15.8 (light) / 12.7 (dark); muted on surface 7.6 / 7.3; status pills 6.4 to 6.9 (light), 8.6 to 9.4 (dark); primary button 6.2 / 8.6; focus ring 6.2 / 8.8; unsynced and error text 6.3 to 9.7. Avatar letters on the 10 server-palette colors, taking the better of white and #1f2328 (`readableOn()`): **6 reach 4.5:1** (#d6336c 4.62 white, #7048e8 5.55 white, #c2255c 5.66 white, #364fc7 6.77 white, #2f9e44 4.59 dark, #f08c00 6.36 dark) and **4 do not** (#e8590c 4.41 dark, #0c8599 4.35 white, #5c940d 4.29 dark, #1c7ed6 4.20 white). With white everywhere, 6 of 10 also fail (the same four plus #2f9e44 3.45 and #f08c00 2.48 are worse), so the helper fixes two of them and improves two more without reaching AA. The letters are 12px bold, which does not qualify as large text. The palette lives in the server and was out of scope. Remote cursor *labels* (white on peer color, 11px) were **not** changed and have the same sub-4.5 cases; they are transient and the overlay is out of scope.
+
+**Not done / limits.** No visual regression test: jsdom does not load the stylesheet. Dark mode follows the OS only (no toggle). The avatar letters are drawn by CSS `content: attr(data-initial)`, so they are not selectable or copyable, and they are `aria-hidden`.
+
+### Manual checklist after any CSS change (caret + overlay alignment)
+
+Use two tabs on the same `/doc/<id>`, tab A and tab B. Do this in light and dark mode, at 100% zoom, then once at a narrow width (about 400px).
+
+**Caret behaviour (tab A, local):**
+1. Click in the empty page, type `hello world`. The caret stays after each character (never jumps back).
+2. Press **Home**, then type `X`. The caret stays right after the `X`; type `YZ`, caret after `Z`.
+3. Click in the middle of a word and type 3 letters: caret after the third.
+4. Press **End**, type `!!!`: they appear at the end, caret after them.
+5. **With B typing:** keep A's caret in the middle of a line. In B, type at the start of the document: A's text shifts, A's caret stays on the same character and A can keep typing without it being pulled back. Then have B type at the end: A's caret does not move.
+6. Select a word in A, type over it: the selection is replaced and the caret is after the new text.
+
+**Overlay alignment (look at tab A while B moves):**
+7. B's caret sits exactly between the same two characters as in B (zoom into a short line; compare a few positions: start, middle, end of line, after a space).
+8. B selects across a wrapped paragraph: one highlight per visual line, edges on glyph boundaries, none over the gap between lines.
+9. B's caret after a trailing newline sits on the new empty line.
+10. Paste ~200 lines in A, scroll A: B's caret and selection stay glued to the same characters while scrolling.
+11. Resize the window so the text re-wraps: B's caret follows its character, no drift.
+12. B near the first line: label is below the caret; near the right edge: label grows leftwards; it fades after a moment and returns when B moves.
+13. Compare the first line at 100%, 150% and 200% zoom: the caret stays on the right line (labels may be a few px off, known).
+
+**New UI:**
+14. Status pill shows a colored dot: green online, amber connecting, red offline. Click **Go offline**: pill turns red, the button becomes the blue **Go online**, and the Demo switch is on. The header and the Demo panel show the same unsynced count.
+15. Type in A while offline: the counter rises. Go online: it returns to 0, and B has the text.
+16. **Copy link**: shows "Link copied"; paste into a new tab to open the same doc. (On a non-localhost http origin the Clipboard API is unavailable and it says "Could not copy: use the address bar".)
+17. Alone in a doc: the Online card shows the hint. Open a second tab: the hint disappears and the second avatar appears with its initials in its server color. Your row shows a highlighted "(you)". Rename yourself: the avatar initials update.
+18. Narrow width (about 400px): one column, nothing clipped horizontally, the page scrolls, the paper stays at least 320px tall, Online and Demo cards sit below it.
+19. Tab through the page: every button, the name input and the textarea show a visible focus ring in both schemes.

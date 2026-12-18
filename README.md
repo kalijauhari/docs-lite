@@ -36,7 +36,8 @@ Then open two tabs on <http://localhost:5173/doc/demo> (<http://127.0.0.1:5173/d
 
 - live sync between the tabs, and each tab's name and colour in the online list;
 - the other tab's caret and selection with a name label;
-- a **Go offline / Go online** button in the header. Go offline in one tab, type in both, then go online: both texts merge, nothing is lost, and the header shows how many of your edits are not yet acknowledged.
+- a status pill with a coloured dot (online, connecting, offline, superseded), a **Go offline / Go online** button, and the unsynced count in the header. Go offline in one tab, type in both, then go online: both texts merge, nothing is lost. The **Demo** card repeats the offline switch and the count;
+- avatar circles with initials in each peer's server-assigned colour, a highlighted "(you)", a **Copy link** button, and a hint when you are the only one in the document. The page follows the OS light or dark setting and collapses to one column on narrow screens.
 
 `/` redirects to a fresh random document. Any `/doc/<id>` (letters, digits, `_`, `-`, up to 64 characters) is its own room. The Vite dev server (port 5173) proxies `/ws` to the relay (port 3001), and the database is created at `data/docs.db`.
 
@@ -416,7 +417,7 @@ To scale out you would need: a shared pub/sub (for example Redis or NATS) so a b
 
 ## 8. Testing strategy
 
-All counts below are from a run on the final code, on **Node 22.24 (Windows)**, with `npm test` (vitest 2.1.9): **606 tests in 23 files, all passing**; `npm run typecheck` is clean. The suite took 48.8 s as reported by vitest (64 s end to end including `npx` start-up). Timing varies from run to run and machine to machine.
+All counts below are from a run on the final code, on **Node 22.24 (Windows)**, with `npm test` (vitest 2.1.9): **638 tests in 24 files, all passing**; `npm run typecheck` is clean. The suite took 48.8 s on the earlier 606-test run (not re-measured since). Timing varies from run to run and machine to machine.
 
 | Tests | File | What it covers |
 |---|---|---|
@@ -433,19 +434,20 @@ All counts below are from a run on the final code, on **Node 22.24 (Windows)**, 
 | 7 | [`server/test/durability.order.test.ts`](apps/server/test/durability.order.test.ts) | persist-then-broadcast-then-ack ordering |
 | 2 | [`server/test/crash.integration.test.ts`](apps/server/test/crash.integration.test.ts) | SIGKILL recovery |
 | 39 | [`client/test/binding.test.ts`](apps/client/test/binding.test.ts) | text/selection to ops, UTF-16 vs code points |
-| 20 | [`client/test/controller.test.ts`](apps/client/test/controller.test.ts) | simulated textarea: typing, paste, IME, remote caret |
+| 27 | [`client/test/controller.test.ts`](apps/client/test/controller.test.ts) | simulated textarea: typing, paste, IME, remote caret, caret while typing |
 | 44 | [`client/test/collab.test.ts`](apps/client/test/collab.test.ts) | outbox, acks, resync, backoff, offline toggle |
 | 33 | [`client/test/presence.test.ts`](apps/client/test/presence.test.ts) | pure cursor resolution |
 | 40 | [`client/test/collab.presence.test.ts`](apps/client/test/collab.presence.test.ts) | peer table, heartbeat, wiring |
 | 39 | [`client/test/presence.dom.test.ts`](apps/client/test/presence.dom.test.ts) | cursor overlay and online list in jsdom |
-| 13 | [`client/test/editor.dom.test.ts`](apps/client/test/editor.dom.test.ts) | real React components in jsdom |
+| 18 | [`client/test/ui.dom.test.ts`](apps/client/test/ui.dom.test.ts) | avatars, initials, copy-link, empty hint (structure and safety only) |
+| 20 | [`client/test/editor.dom.test.ts`](apps/client/test/editor.dom.test.ts) | real React components in jsdom, caret while typing |
 | 8 | [`client/test/net.integration.test.ts`](apps/client/test/net.integration.test.ts) | fuzz: real binding + real relay + real WebSockets |
 | 22 | [`client/test/reconnect.test.ts`](apps/client/test/reconnect.test.ts) | reconnect checklist over a manual network |
 | 29 | [`client/test/sim.deterministic.test.ts`](apps/client/test/sim.deterministic.test.ts) | fixed-seed simulations, determinism, shrinker, CLI |
 | 4 | [`client/test/chaos.test.ts`](apps/client/test/chaos.test.ts) | real WebSockets through a faulty TCP proxy |
-| **620** | 23 files | |
+| **638** | 24 files | |
 
-Those rows add up to 620. There are no sleeps in the tests: waits are event-driven, and time-dependent code takes an injected clock (`ManualScheduler`, `ManualTimers`, a virtual clock in the simulation).
+Those rows add up to 638. There are no sleeps in the tests: waits are event-driven, and time-dependent code takes an injected clock (`ManualScheduler`, `ManualTimers`, a virtual clock in the simulation).
 
 **Unit tests** pin the exact behaviour (tie-breaks, buffering, tombstones, anchors).
 
