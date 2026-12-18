@@ -417,7 +417,7 @@ To scale out you would need: a shared pub/sub (for example Redis or NATS) so a b
 
 ## 8. Testing strategy
 
-All counts below are from a run on the final code, on **Node 22.24 (Windows)**, with `npm test` (vitest 2.1.9): **638 tests in 24 files, all passing**; `npm run typecheck` is clean. The suite took 48.8 s on the earlier 606-test run (not re-measured since). Timing varies from run to run and machine to machine.
+All counts below are from a run on the final code, on **Node 22.24 (Windows)**, with `npm test` (vitest 2.1.9): **638 tests in 24 files, all passing**; `npm run typecheck` is clean. The suite took 47 to 78 s as reported by vitest across 4 passing `npm test` runs (47.2, 50.9, 59.6, 78.2 s; 56 to 84 s end to end including `npx` start-up), re-measured on the 638-test code. Timing varies from run to run and machine to machine.
 
 | Tests | File | What it covers |
 |---|---|---|
