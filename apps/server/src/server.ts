@@ -142,6 +142,12 @@ interface ClientConn {
   cursor: CursorState | null;
   /** Clock time of the last frame of ANY kind from this socket (heartbeat liveness). */
   lastSeen: number;
+  /**
+   * The relay has cut this connection off (heartbeat eviction, or a newer connection took its site) and told the
+   * socket to close. Frames the peer had already sent are still in flight and may be delivered before the close
+   * completes. They are not protocol violations and must have no effect, so `message()` drops them.
+   */
+  retired: boolean;
   /** Presence rate window: start time, messages in it, completed consecutive over-limit windows. */
   winStart: number;
   winCount: number;
@@ -327,6 +333,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
       // close below normally reaches a socket nobody listens to. For two real tabs sharing a site id it is simply
       // true: a newer connection holds the site.
       log(`stale join for ${msg.site} refused (connection ${conn.id} is older than ${previous.id})`);
+      conn.retired = true; // whatever else this abandoned socket had in flight is moot too
       conn.ws.close(CLOSE.policy, SUPERSEDED_REASON);
       return;
     }
@@ -336,6 +343,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     if (previous) {
       room.dirty.delete(previous);
       previous.room = null;
+      previous.retired = true;
       previous.ws.close(CLOSE.policy, SUPERSEDED_REASON);
     }
 
@@ -489,6 +497,7 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
       if (clock.now() - conn.lastSeen < deadline) continue;
       log(`heartbeat timeout: ${conn.site || '(unjoined)'}`);
       conns.delete(conn); // evict once; the socket's own late close event is then a no-op
+      conn.retired = true;
       dropConn(conn);
       conn.ws.close(CLOSE.heartbeat, HEARTBEAT_REASON);
     }
@@ -500,11 +509,12 @@ export function startRelay(opts: RelayOptions = {}): Promise<Relay> {
     const conn: ClientConn = {
       id: nextConnId++,
       ws, room: null, site: '', name: '', color: '', cursor: null,
-      lastSeen: now, winStart: now, winCount: 0, overWindows: 0,
+      lastSeen: now, retired: false, winStart: now, winCount: 0, overWindows: 0,
     };
     conns.add(conn);
     return {
       message(data, isBinary) {
+        if (conn.retired) return; // already cut off by us; whatever was in flight is moot (see ClientConn.retired)
         conn.lastSeen = clock.now();
         try {
           if (isBinary) throw new ProtocolError('binary frames are not supported');

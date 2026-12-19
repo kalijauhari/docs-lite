@@ -246,8 +246,12 @@ function describe(peers: Peer[], store: Store): string {
 
 /** The same end-state invariants as the virtual sim (see world.ts verifyEndState / verifyPresence). */
 function verify(peers: Peer[], store: Store, relay: Relay, log: string[]): void {
-  const bad = log.find((l) => /protocol error|internal error|ERROR/.test(l));
-  if (bad) throw new Error(`server-error-log: ${bad}`);
+  const badAt = log.findIndex((l) => /protocol error|internal error|ERROR/.test(l));
+  if (badAt >= 0) {
+    // The relay log around the first error is the evidence: which connection, and what happened to it just before.
+    const context = log.slice(Math.max(0, badAt - 12), badAt + 4).map((l, i) => `  ${Math.max(0, badAt - 12) + i === badAt ? '>>' : '  '} ${l}`);
+    throw new Error(`server-error-log: ${log[badAt]}\nrelay log around it:\n${context.join('\n')}`);
+  }
   const ref = peers[0]!;
   const text = ref.client.doc.text();
   for (const p of peers) {
