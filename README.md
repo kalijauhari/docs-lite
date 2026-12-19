@@ -417,7 +417,7 @@ To scale out you would need: a shared pub/sub (for example Redis or NATS) so a b
 
 ## 8. Testing strategy
 
-All counts below are from a run on the final code, on **Node 22.24 (Windows)**, with `npm test` (vitest 2.1.9): **638 tests in 24 files, all passing**; `npm run typecheck` is clean. The suite took 47 to 78 s as reported by vitest across 4 passing `npm test` runs (47.2, 50.9, 59.6, 78.2 s; 56 to 84 s end to end including `npx` start-up), re-measured on the 638-test code. Timing varies from run to run and machine to machine.
+All counts below are from a run on the final code, on **Node 22.24 (Windows)**, with `npm test` (vitest 2.1.9): **647 tests in 25 files, all passing**; `npm run typecheck` is clean. Thirty consecutive full runs of the final code all passed; each took 21.7 to 106.4 s wall-clock including `npx` start-up (mean 45.7 s). Timing varies from run to run and machine to machine.
 
 | Tests | File | What it covers |
 |---|---|---|
@@ -432,6 +432,7 @@ All counts below are from a run on the final code, on **Node 22.24 (Windows)**, 
 | 27 | [`server/test/presence.integration.test.ts`](apps/server/test/presence.integration.test.ts) | presence, heartbeat, limits |
 | 25 | [`server/test/persistence.integration.test.ts`](apps/server/test/persistence.integration.test.ts) | restart, floor, lifecycle, damaged rooms |
 | 7 | [`server/test/durability.order.test.ts`](apps/server/test/durability.order.test.ts) | persist-then-broadcast-then-ack ordering |
+| 9 | [`server/test/eviction.test.ts`](apps/server/test/eviction.test.ts) | late frames from evicted, superseded and stale connections are dropped |
 | 2 | [`server/test/crash.integration.test.ts`](apps/server/test/crash.integration.test.ts) | SIGKILL recovery |
 | 39 | [`client/test/binding.test.ts`](apps/client/test/binding.test.ts) | text/selection to ops, UTF-16 vs code points |
 | 27 | [`client/test/controller.test.ts`](apps/client/test/controller.test.ts) | simulated textarea: typing, paste, IME, remote caret, caret while typing |
@@ -445,9 +446,9 @@ All counts below are from a run on the final code, on **Node 22.24 (Windows)**, 
 | 22 | [`client/test/reconnect.test.ts`](apps/client/test/reconnect.test.ts) | reconnect checklist over a manual network |
 | 29 | [`client/test/sim.deterministic.test.ts`](apps/client/test/sim.deterministic.test.ts) | fixed-seed simulations, determinism, shrinker, CLI |
 | 4 | [`client/test/chaos.test.ts`](apps/client/test/chaos.test.ts) | real WebSockets through a faulty TCP proxy |
-| **638** | 24 files | |
+| **647** | 25 files | |
 
-Those rows add up to 638. There are no sleeps in the tests: waits are event-driven, and time-dependent code takes an injected clock (`ManualScheduler`, `ManualTimers`, a virtual clock in the simulation).
+Those rows add up to 647. There are no sleeps in the tests: waits are event-driven, and time-dependent code takes an injected clock (`ManualScheduler`, `ManualTimers`, a virtual clock in the simulation).
 
 **Unit tests** pin the exact behaviour (tie-breaks, buffering, tombstones, anchors).
 
@@ -493,7 +494,7 @@ Those are 200 simulated runs and 5 chaos runs. Over the whole project more were 
 
 ## 9. Bugs the tests found
 
-Five stories, each with what failed, the cause, the fix and the test that now pins it. The long forms are in [`docs/notes.md`](docs/notes.md).
+Six stories, each with what failed, the cause, the fix and the test that now pins it. The long forms are in [`docs/notes.md`](docs/notes.md).
 
 **1. Site ids named like `Object.prototype` members.** State vectors are plain objects, and the code reads them as `sv[site] ?? 0`. A client that picks the site id `constructor` or `__proto__` would read an *inherited* value (a function, or the prototype) instead of `undefined`, which corrupts seq checks. Site ids come from untrusted clients, so this is reachable over the wire. Fix: `isUsableSiteId` rejects empty ids and `Object.prototype` member names in the CRDT, and the protocol validators reject them at the edge, including inside state vectors and cursor anchors. Pinned by [`doc.test.ts`](packages/crdt/test/doc.test.ts#L38), [`validate.test.ts`](packages/protocol/test/validate.test.ts#L35), [`validateSnapshot.test.ts`](packages/protocol/test/validateSnapshot.test.ts#L61) and [`relay.integration.test.ts`](apps/server/test/relay.integration.test.ts#L262). *Honest note:* my notes record this as a hazard identified and designed against, not as a failing test I then fixed, so I am not claiming a test discovered it.
 
@@ -514,6 +515,12 @@ Five stories, each with what failed, the cause, the fix and the test that now pi
 - *Tests:* 7 in [`controller.test.ts`](apps/client/test/controller.test.ts) and 6 in [`editor.dom.test.ts`](apps/client/test/editor.dom.test.ts) fail without the fix (checked with `git stash`); they assert `selectionStart`/`selectionEnd` after every keystroke.
 - *Why nothing caught it:* `SimTextarea` applied the view only when the controller notified, and a local edit does not notify the controller, so the layout-effect re-run never happened in the simulation. The jsdom tests typed one burst, or never had a remote change first. The fuzz compared text and cursors, never the caret after each keystroke. `SimTextarea` now models the effect, gated on the same deps as React.
 
+**6. Frames from a connection the relay had just evicted were logged as protocol errors (found as a chaos test that failed in a few percent of runs).** `chaos.test.ts` failed with `server-error-log: protocol error: join first`.
+- *Cause:* when the relay's event loop stalls for longer than the heartbeat deadline, its timer sweep runs before it reads the frames already waiting on healthy sockets. Their `lastSeen` is stale, so it evicts them (detaches the connection, closes with 4000). The queued `op` and `presence` frames are then delivered to the detached connection, `conn.room` is null, and the handler throws `join first`: a protocol error log, an `error` frame, and a second close with 1008. The client did nothing wrong. It is the same class as the stale-join bug (a frame arriving at a connection the relay has already moved on from), not an ordering bug in the CRDT or the sync.
+- *Fix:* `ClientConn.retired`, set when the relay evicts a connection, supersedes it with a newer join, or refuses a stale join. `message()` drops everything from a retired connection. A real violation on a live connection (op or presence before join) is still a protocol error; two tests pin that.
+- *Evidence:* in 4 failures with the diagnostics on, every offending connection had been evicted by the heartbeat sweep first, silent for 369 to 415 ms against a 300 ms deadline, and its first late frame was an `op` each time. Injecting a 450 ms event-loop stall into the chaos run gave `join first` in 4 of 18 runs before the fix and 0 of 30 after (0 of 30 at 800 ms too). I did not measure event-loop lag inside the failing runs themselves.
+- *Tests:* 9 in [`eviction.test.ts`](apps/server/test/eviction.test.ts), in-process and on a manual clock, 6 of which fail without the fix (checked with `git stash`).
+- *Not fixed, on purpose:* a stall longer than the deadline still evicts healthy clients. They reconnect and resync, and the chaos convergence invariants held in every run, but there is no separate test for "no edit is lost after a spurious eviction". Detecting liveness from bytes received rather than frames processed would avoid the eviction; that is a design change, not part of this fix.
 Also found along the way, and worth knowing: a latent frame-size bug (a long offline session could not sync because 5000 ops with a 64-character site id exceed the 1 MiB frame limit; the client now splits frames by bytes) and a hole in the simulation's own network model (seed 143, not a product bug). Both are in the notes.
 
 ---
@@ -537,7 +544,7 @@ Also found along the way, and worth knowing: a latent frame-size bug (a long off
 - **A fresh `siteId` per page load.** Unsynced offline edits live only in memory, so a **reload or closed tab loses edits that were never acknowledged** (the client shows a `beforeunload` confirmation while there are unsynced ops, and the header shows the count). Edits that were acked are safe. Reusing a site id would need the server to report the client's last durable seq so numbering can continue, plus an outbox persisted in the browser. Not built. This is the main reason the offline demo is a toggle, not "close the laptop".
 - **Plain text only, no auth.** No formatting, comments, permissions or accounts. Anyone with the URL can edit, anyone can claim any display name, and a client that learns another's site id can supersede it.
 - **Not grapheme-aware.** One element is one Unicode code point. A ZWJ emoji or a flag is several elements, so a concurrent edit or remote delete can split a grapheme cluster.
-- **Node 24 on Windows.** On Node 24.15 with vitest 2.1.9 the WebSocket suite intermittently died with `Worker exited unexpectedly` (exit `0xC0000409`, a native fast-fail, no JS error) in roughly 5 to 15% of runs, while 53 runs on Node 22 had none. It is strongly correlated with Node 24, not proven to be a Node bug, and no retry was added because that would hide real failures. The repo pins `engines: ">=22 <23"` and `.nvmrc` to 22. The evidence is in [`docs/notes.md`](docs/notes.md#test-environment-finding-honest-note). A failure with an assertion message is real; a bare worker crash on Node 24 is this issue.
+- **Node 24 on Windows.** On Node 24.15 with vitest 2.1.9 the WebSocket suite intermittently died with `Worker exited unexpectedly` (exit `0xC0000409`, a native fast-fail, no JS error) in roughly 5 to 15% of runs, while 53 runs on Node 22 had none (that count is about worker crashes only; assertion failures are a different matter, see section 9, story 6). It is strongly correlated with Node 24, not proven to be a Node bug, and no retry was added because that would hide real failures. The repo pins `engines: ">=22 <23"` and `.nvmrc` to 22. The evidence is in [`docs/notes.md`](docs/notes.md#test-environment-finding-honest-note). A failure with an assertion message is real; a bare worker crash on Node 24 is this issue.
 - **Dev tooling advisories.** `npm audit` reports 6 findings, all in the dev toolchain (vitest, vite, esbuild); `npm audit --omit=dev` reports none. They need semver-major upgrades and were not taken. See [`docs/notes.md`](docs/notes.md#npm-audit-triage-run-on-the-final-lockfile---force-never-used). The Vite dev server now binds `127.0.0.1` by default, so these advisories are not reachable from other machines unless you opt in with `DEV_HOST=true` (section 1). The relay, which has no such advisories, still binds `0.0.0.0` by default.
 
 ---

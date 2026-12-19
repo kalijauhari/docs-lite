@@ -84,7 +84,7 @@ Evidence it is the runtime and not the code:
   binary-frame and validation groups did not fix it).
 - The same hostile-input traffic replayed in plain Node (300 iterations), a no-app-code `ws` churn test, and a relay
   boot/close loop inside vitest did NOT reproduce it.
-- **On Node 22 LTS: 0 crashes in 53 runs** (45 server-suite runs + 8 full-suite runs, all 95/95 passing), versus several
+- **On Node 22 LTS: 0 worker crashes in 53 runs** (45 server-suite runs + 8 full-suite runs, all 95/95 passing at the time; that count says nothing about assertion failures, and a separate flake, "chaos flake" below, was found later), versus several
   crashes in a comparable number of Node 24 runs.
 
 Conclusion: not proven to be a Node 24 bug (no minimal repro), but strongly correlated with it. Recommendation: develop and run
@@ -734,3 +734,36 @@ Use two tabs on the same `/doc/<id>`, tab A and tab B. Do this in light and dark
 17. Alone in a doc: the Online card shows the hint. Open a second tab: the hint disappears and the second avatar appears with its initials in its server color. Your row shows a highlighted "(you)". Rename yourself: the avatar initials update.
 18. Narrow width (about 400px): one column, nothing clipped horizontally, the page scrolls, the paper stays at least 320px tall, Online and Demo cards sit below it.
 19. Tab through the page: every button, the name input and the textarea show a visible focus ring in both schemes.
+
+## Chaos flake: `server-error-log: protocol error: join first` (found after v1.0.0)
+
+**Symptom.** In 2 of my first 9 full-suite runs, one test in `chaos.test.ts` failed: `server-error-log: protocol error: join first`. The relay logs every protocol error and the chaos run fails on any, so a log line fired that should not have.
+
+**Rates, measured** (Node 22, Windows, vitest 2.1.9, JSON reporter, every failure kept). Counts are test runs, not tests:
+
+| Mode | Runs | Failing runs |
+|---|---|---|
+| `chaos.test.ts` alone, before the fix | 100 | 1 (seed 1) |
+| full suite, one at a time, before the fix | 30 | 0 |
+| full suite, two at once (CPU load), before the fix | 30 | 19 (34 failing chaos tests; 5 more in `persistence.integration`, which time out) |
+| `chaos.test.ts` alone, after the fix | 100 | 0 test failures, plus 1 run whose JSON was never written (2.4 s, no log) and that passed when repeated; not counted as a test result |
+| full suite, one at a time, after the fix | 30 | 0 (647 tests each) |
+| full suite, two at once, after the fix | 30 | 2, none of them chaos: `crash.integration` "server did not start" in both, and one `sim.deterministic` "stall: wall-clock budget exceeded" |
+
+The first attempt at the isolated loop was invalid: an `if`-expression returned a bare string instead of an array, so it ran the whole suite, not the chaos file. Those results (11 of 100 failing, across several files) were discarded and the loop was redone. So, honestly: it fails alone, rarely (1 in 100), and much more often (19 of 30 runs) when the machine is loaded. Under 2-at-once load the other failures are timeouts in other files; those are load effects on tests with wall-clock budgets and were not investigated.
+
+**Which check fires.** `handlePresence` and `handleOps` in `apps/server/src/server.ts` throw `ProtocolError('join first')` when `conn.room` is null. Not a truncated frame (the frames parsed), not a stale join (that logs `stale join ... refused` and was never in the log before the error), not a join after supersede (the superseded connection's `room` is nulled and it is closed with 1008 plus a reason; no `join first` was logged next to a supersede in any captured failure).
+
+**What the evidence shows.** With temporary diagnostics in the relay (since reverted), 4 failures were captured with connection ids. In all 4 the offending connection had been evicted by the heartbeat sweep immediately before the error (silent for 369 to 415 ms against the 300 ms deadline: 100 ms interval x 3), and its first late frame was an `op`. The chaos relay logs the sweep as `heartbeat timeout: cN`, directly above the error, in the 8 failures that had the context line.
+
+**Mechanism (inferred, one step not directly observed).** A stall in the relay's event loop (CPU contention) makes the sweep timer run before the socket reads: the connection looks silent, is evicted (`conns.delete`, `dropConn` sets `room = null`), and the frames already in its socket buffer are then delivered to the same `message()` handler. I did not measure the loop lag inside a failing run. What I did verify: a pure 450 ms synchronous stall injected into the chaos run (no other load) reproduces `join first` in 4 of 18 runs before the fix, and 0 of 18 with no stall.
+
+**Which of the three:** none of (a), (b) or (c) as stated, and closest to (b). The test assertion is right: a log line `protocol error` for a client that did nothing wrong IS a relay bug, because the relay is blaming the client for its own eviction (and sends it an `error` frame and a second close code). It is not the seed-59 class (an old join arriving after a new one: that is refused by the stale-join check and still is). It is the same shape one step later: a frame arriving at a connection the relay has already moved on from. It is not a test-timing issue, since the fault is injected by the load, not by a test assertion racing the proxy. I did not see the proxy's severing or half-open faults produce it: in every captured failure the heartbeat sweep ran first. I did not test this by turning those faults off.
+
+**Fix.** `ClientConn.retired`, set on heartbeat eviction, on being superseded by a newer join, and on a refused stale join. `message()` returns early for a retired connection: no log, no `error` frame, no store write, no ack, no second close. The assertion in `chaos.ts` was not loosened (it only got more context in its failure message). `apps/server/test/eviction.test.ts`: 9 tests, 6 fail without the fix.
+
+**After the fix.** Injecting the same 450 ms stall: `join first` in 0 of 30 runs (800 ms: 0 of 30). The loops above.
+
+**Not fixed, on purpose.** A stall longer than the deadline still evicts healthy clients, because liveness is judged by frames processed, not bytes received. They reconnect and resync and the end-state invariants held in every run I checked, but there is no dedicated test for it. That would be a design change.
+
+**Not tested.** Linux and macOS, other CPU loads, Node 24, and the effect of the 3 clients x 80 steps size. The "first failure that wasn't captured" (a single failing test in my first full run) was not identified; the failures I did capture are all this one.
